@@ -1828,6 +1828,11 @@ def tokenizer_files(meta):
     # tokenizer.json it gives is the release's (vocab, the 549,662 merges, the 249 added tokens)
     if model == "bpe" and meta.get("tokenizer.ggml.pre") == "ergo" and meta.get("tokenizer.ggml.merges"):
         return spm_tokenizer_files(meta)
+    # Google Gemma 4 (and MedGemma 2): llama.cpp's "gemma4" model is the same SentencePiece-style BPE
+    # (spaces to U+2581, no word splitting, the merges over characters, byte_fallback), written
+    # from the release's tokenizer.json with its merges and without a space prefix
+    if model == "gemma4" and meta.get("tokenizer.ggml.merges"):
+        return spm_tokenizer_files(meta)
     if model != "gpt2":
         sys.exit(f"tokenizer model {model!r} is not byte-level BPE (gpt2): not supported")
     types = meta.get("tokenizer.ggml.token_type") or [1] * len(toks)

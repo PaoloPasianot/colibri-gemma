@@ -41,7 +41,7 @@ from pathlib import Path
 
 import numpy as np
 
-SEED = {"e": 20261229, "moe": 20261216}
+SEED = {"e": 20261229, "moe": 20262154}
 
 COMMON = {
     "vocab_size": 320,
