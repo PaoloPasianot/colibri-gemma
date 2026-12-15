@@ -41,11 +41,11 @@ class Gemma4ChatTemplateTest(unittest.TestCase):
             srv.ARCH = "gemma4"
             case = GOLDEN["cases"]["tools_declared"]["input"]
             self.assertEqual(srv.render_chat_for_arch(case["messages"], False, None, case["tools"]),
-                             GOLDEN["cases"]["tools_declared"]["output"] + "<|channel>thought\n<channel|>")
-            os.environ["COLI_GEMMA4_EMPTY_THOUGHT"] = "0"
+                             GOLDEN["cases"]["tools_declared"]["output"])
+            os.environ["COLI_GEMMA4_EMPTY_THOUGHT"] = "1"
             try:
                 self.assertEqual(srv.render_chat_for_arch(case["messages"], False, None, case["tools"]),
-                                 GOLDEN["cases"]["tools_declared"]["output"])
+                                 GOLDEN["cases"]["tools_declared"]["output"] + "<|channel>thought\n<channel|>")
             finally:
                 del os.environ["COLI_GEMMA4_EMPTY_THOUGHT"]
         finally:
@@ -118,6 +118,7 @@ class Gemma4ToolCallTest(unittest.TestCase):
 
     def test_the_empty_thought_after_the_cue(self):
         old = srv.ARCH
+        os.environ["COLI_GEMMA4_EMPTY_THOUGHT"] = "1"
         try:
             srv.ARCH = "gemma4"
             for name in ("user", "tool_call_and_response"):
@@ -131,6 +132,7 @@ class Gemma4ToolCallTest(unittest.TestCase):
                              case["output"])
         finally:
             srv.ARCH = old
+            del os.environ["COLI_GEMMA4_EMPTY_THOUGHT"]
 
     def test_reasoning_split(self):
         old = srv.ARCH

@@ -6157,15 +6157,16 @@ def render_chat_gemma4(messages, enable_thinking=False, reasoning_effort=None, t
 
 
 def gemma4_empty_thought(text, enable_thinking, add_generation_prompt=True):
-    """With reasoning off, the turn the model is about to write opens with an empty thought
-    channel, <|channel>thought\n<channel|>, after the template's cue. MedGemma 2 opens a channel of
-    its own before a tool call or after a tool's answer even with reasoning off, and on a CPU that
-    is minutes of reasoning before the first useful token: with the empty channel in front it
-    writes the call or the answer straight away (measured on MedGemma 2 E4B: the tool call in 20
-    tokens instead of 295, the read report's answer with no reasoning). The channel is the shape
-    the template gives a past turn's reasoning, and llama.cpp's gemma4 parser reads it as empty
-    reasoning. COLI_GEMMA4_EMPTY_THOUGHT=0 leaves the template's prompt as it is."""
-    if enable_thinking or add_generation_prompt is not True or os.environ.get("COLI_GEMMA4_EMPTY_THOUGHT", "1") == "0":
+    """COLI_GEMMA4_EMPTY_THOUGHT=1: with reasoning off, the turn the model is about to write opens
+    with an empty thought channel, <|channel>thought\n<channel|>, after the template's cue (the
+    shape the template gives a past turn's reasoning). Off by default, as the template has it.
+    MedGemma 2 opens a channel of its own before a tool call or after a tool's answer even with
+    reasoning off; with the empty channel in front the tool call comes in 20 tokens instead of 295,
+    but the reasoning does not go away: it moves into the answer, where the client shows it (goose
+    showed a restatement of its instructions, then the answer twice). Measured on MedGemma 2 E4B, a
+    report read in the user's turn: with the channel, a draft and then the answer; without it, the
+    answer alone, 625 tokens, no reasoning."""
+    if enable_thinking or add_generation_prompt is not True or os.environ.get("COLI_GEMMA4_EMPTY_THOUGHT", "0") != "1":
         return text
     if text.endswith(GEMMA4_TURN_OPEN + "model\n") or text.endswith(GEMMA4_RESPONSE_CLOSE):
         return text + GEMMA4_THOUGHT_OPEN + GEMMA4_CHANNEL_CLOSE
