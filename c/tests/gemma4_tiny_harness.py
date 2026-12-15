@@ -9,15 +9,16 @@ modeling file pinned by SHA-256), so the engine and its oracle never share an au
 What is checked, all token-exact (argmax, no tolerances):
   - greedy generation for three cases, each longer than the 6-token window
   - teacher forcing at every position via the GEMMA4_LOGITS dump
-  - the same tokens from the checkpoint's own BF16 matrices (GEMMA4_DENSE_BITS=0) and from
-    prefill in blocks of 3 and of 1 (the window rings and the shared KV across blocks)
+  - the same tokens from the checkpoint's own BF16 matrices (GEMMA4_DENSE_BITS=0), from prefill in
+    blocks of 3 and of 1 (the window rings and the shared KV across blocks), and on the MoE variant
+    from an expert cache of one routing step (every layer evicts and reads its experts from the file)
   - the multimodal release's layout (model_type gemma4, the text model under text_config, its
     tensors under model.language_model.) gives the same tokens
   - the fixture as a GGUF (model.gguf, llama.cpp's converter's layout, from make_gemma4_tiny.py
     --gguf) through tools/gguf_import.py gives the same tokens, and its tokenizer
   - determinism (two identical runs, identical tokens)
   - block invariance, BIT for bit: every position's logits are the same bytes whatever the
-    prefill blocks (256, 3, 1)
+    prefill blocks (256, 3, 1) and the expert cache
   - the oracle BITES: a corrupted weight must change the output
 
 The engine runs in its exact-math configuration (the reference's engine_env): every matrix
@@ -110,7 +111,8 @@ def check_determinism(binary, fixture, reference):
 def check_block_invariance(binary, fixture, reference):
     """A row is a function of its own inputs, never of the rows that share its prefill block:
     the logits must be the same BYTES for every block size."""
-    variants = {"blocks of 3": {"GEMMA4_CHUNK": "3"}, "one token at a time": {"GEMMA4_CHUNK": "1"}}
+    variants = {"blocks of 3": {"GEMMA4_CHUNK": "3"}, "one token at a time": {"GEMMA4_CHUNK": "1"},
+                "an expert cache of top-k": {"GEMMA4_EXPERT_CACHE": "4"}}
     for name, case in reference["cases"].items():
         base = logits_bytes(binary, fixture, case["greedy_full_ids"], reference["engine_env"])
         for label, extra in variants.items():
@@ -232,6 +234,13 @@ def main():
     check_greedy(binary, fixture, reference, label="the checkpoint's BF16 matrices", extra={"GEMMA4_DENSE_BITS": "0"})
     check_greedy(binary, fixture, reference, label="prefill in blocks of 3", extra={"GEMMA4_CHUNK": "3"})
     check_greedy(binary, fixture, reference, label="prefill one token at a time", extra={"GEMMA4_CHUNK": "1"})
+    if args.variant == "moe":
+        # a cache of one routing step (top-k experts a layer): every layer evicts and reads again,
+        # the reads dropped from the page cache too
+        check_greedy(binary, fixture, reference, label="an expert cache of top-k, read from the file",
+                     extra={"GEMMA4_EXPERT_CACHE": "4", "GEMMA4_EXPERT_DROP": "1"})
+        check_greedy(binary, fixture, reference, label="an expert cache of top-k, prefill in blocks of 3",
+                     extra={"GEMMA4_EXPERT_CACHE": "4", "GEMMA4_CHUNK": "3"})
     check_release_layout(binary, fixture, reference)
     check_gguf(binary, fixture, reference)
     check_determinism(binary, fixture, reference)

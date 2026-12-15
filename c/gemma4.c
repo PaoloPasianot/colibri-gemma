@@ -42,6 +42,14 @@
  *   GEMMA4_CTX         the context (default 8192)
  *   GEMMA4_CHUNK       the rows a prefill block (default 256)
  *   GEMMA4_LOGITS      a file: every prompt row's logits, f32 [n][vocab] (teacher forcing)
+ *   GEMMA4_EXPERT_CACHE  the routed experts a layer keeps in RAM (26B-A4B); unset, as many as fit in
+ *                      the RAM the dense part leaves less GEMMA4_RESERVE_GB (1.5): the rest are read
+ *                      from the file when the router picks them, the least recently used giving way
+ *   GEMMA4_EXPERT_DROP 1: an expert read leaves the page cache (a small machine measured on a big one)
+ *
+ * MedGemma 2 26B-A4B (Unsloth's UD-Q4_K_XL, 17 GB, 14.4 GB of it routed experts) on a 4-core Xeon
+ * with the experts read from the file (GEMMA4_EXPERT_DROP=1, cold): 16 experts a layer, 4.3 GB of
+ * RSS, 1.76 tok/s; 32, 6.0 GB, 2.24 tok/s; 64, 9.3 GB, 3.31 tok/s; the same answer from each.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -450,6 +458,13 @@ static void rowtab_read(const RowTab *r, int64_t row, float *out) {
 
 /* ------------------------------------------------------------------ model ---- */
 
+/* An expert's matrix in the file: the tensor and the element its [O, I] starts at (the release's
+ * one tensor for every expert, or a GGUF's entry for this expert). Read when routed. */
+typedef struct { char *name; int64_t off; int O, I; } EMat;
+/* A layer's expert cache: slots of three matrices, the least recently used one gives way. */
+typedef struct { int eid; uint64_t used; DW g, u, d; } ESlot;
+typedef struct { ESlot *s; int n, cap; int *where; } ECache;
+
 typedef struct {
     float *ln_in, *ln_post_attn, *ln_pre_ffn, *ln_post_ffn, scalar;
     float *qn, *kn;               /* [hd]; kn NULL on a KV-shared layer */
@@ -458,7 +473,8 @@ typedef struct {
     /* MoE */
     float *router, *rscale, *pes; /* [E, H], [H], [E] */
     float *ln_pre_ffn2, *ln_post_ffn1, *ln_post_ffn2;
-    DW *eg, *eu, *ed;             /* [E]: gate [I, H], up [I, H], down [H, I] */
+    EMat *mg, *mu, *md;           /* [E]: where each expert's gate [I, H], up [I, H], down [H, I] are */
+    ECache ec;                    /* the experts read so far, at most ec.cap */
     /* PLE */
     DW ple_gate, ple_proj;        /* [P, H], [H, P] */
     float *ln_ple;
@@ -478,6 +494,9 @@ typedef struct {
     float embed_scale, ple_scale, ple_proj_scale, router_root;
     float inv_swa[G4_MAX_HEAD / 2], inv_full[G4_MAX_HEAD / 2];
     int ctx, pos, chunk;
+    int ecap;                     /* experts a layer keeps (GEMMA4_EXPERT_CACHE, or sized from the RAM) */
+    uint64_t clock, e_hits, e_miss, e_bytes;
+    double t_eread;
 } Model;
 
 static void rope_tables(Model *m) {
@@ -615,9 +634,9 @@ static void model_load(Model *m, const char *dir) {
             l->ln_pre_ffn2 = load_vec(&m->S, LNAME("pre_feedforward_layernorm_2.weight"), H);
             l->ln_post_ffn1 = load_vec(&m->S, LNAME("post_feedforward_layernorm_1.weight"), H);
             l->ln_post_ffn2 = load_vec(&m->S, LNAME("post_feedforward_layernorm_2.weight"), H);
-            l->eg = xcalloc((size_t)E, sizeof(DW), "experts");
-            l->eu = xcalloc((size_t)E, sizeof(DW), "experts");
-            l->ed = xcalloc((size_t)E, sizeof(DW), "experts");
+            l->mg = xcalloc((size_t)E, sizeof(EMat), "experts");
+            l->mu = xcalloc((size_t)E, sizeof(EMat), "experts");
+            l->md = xcalloc((size_t)E, sizeof(EMat), "experts");
             char gu[512], dn[512];
             snprintf(gu, sizeof(gu), "%s", LNAME("experts.gate_up_proj"));
             snprintf(dn, sizeof(dn), "%s", LNAME("experts.down_proj"));
@@ -626,9 +645,9 @@ static void model_load(Model *m, const char *dir) {
                 need_shape(&m->S, gu, 3, sgu);
                 need_shape(&m->S, dn, 3, sdn);
                 for (int e = 0; e < E; e++) {
-                    dw_load_at(&l->eg[e], &m->S, gu, (int64_t)e * 2 * I * H, I, H);
-                    dw_load_at(&l->eu[e], &m->S, gu, (int64_t)e * 2 * I * H + (int64_t)I * H, I, H);
-                    dw_load_at(&l->ed[e], &m->S, dn, (int64_t)e * H * I, H, I);
+                    l->mg[e] = (EMat){strdup(gu), (int64_t)e * 2 * I * H, I, H};
+                    l->mu[e] = (EMat){strdup(gu), (int64_t)e * 2 * I * H + (int64_t)I * H, I, H};
+                    l->md[e] = (EMat){strdup(dn), (int64_t)e * H * I, H, I};
                 }
             } else {   /* a GGUF's, one entry an expert (st_gguf.h): gate|up fused, or apart */
                 for (int e = 0; e < E; e++) {
@@ -637,16 +656,21 @@ static void model_load(Model *m, const char *dir) {
                     if (st_find(&m->S, a)) {
                         int64_t sh[2] = {2 * I, H};
                         need_shape(&m->S, a, 2, sh);
-                        dw_load_at(&l->eg[e], &m->S, a, 0, I, H);
-                        dw_load_at(&l->eu[e], &m->S, a, (int64_t)I * H, I, H);
+                        l->mg[e] = (EMat){strdup(a), 0, I, H};
+                        l->mu[e] = (EMat){strdup(a), (int64_t)I * H, I, H};
                     } else {
                         snprintf(a, sizeof(a), "%slayers.%d.experts.%d.gate_proj", c->prefix, li, e);
                         snprintf(b, sizeof(b), "%slayers.%d.experts.%d.up_proj", c->prefix, li, e);
-                        dw_load(&l->eg[e], &m->S, a, I, H);
-                        dw_load(&l->eu[e], &m->S, b, I, H);
+                        int64_t sh[2] = {I, H};
+                        need_shape(&m->S, a, 2, sh);
+                        need_shape(&m->S, b, 2, sh);
+                        l->mg[e] = (EMat){strdup(a), 0, I, H};
+                        l->mu[e] = (EMat){strdup(b), 0, I, H};
                     }
                     snprintf(a, sizeof(a), "%slayers.%d.experts.%d.down_proj", c->prefix, li, e);
-                    dw_load(&l->ed[e], &m->S, a, H, I);
+                    int64_t sd[2] = {H, I};
+                    need_shape(&m->S, a, 2, sd);
+                    l->md[e] = (EMat){strdup(a), 0, H, I};
                 }
             }
         }
@@ -750,6 +774,99 @@ static void mlp(const DW *gate, const DW *up, const DW *down, const float *xn, i
     free(g); free(u);
 }
 
+/* ---------------------------------------------------------------- experts ---- */
+
+/* the bytes an expert takes in RAM, read as dw_load_at reads it */
+static int64_t emat_bytes(Model *m, const EMat *e) {
+    st_tensor *t = st_find(&m->S, e->name);
+    if (!t) st_die_missing(&m->S, e->name);
+    if (st_is_ggml(t->dtype)) return gq_row_bytes(st_ggml_type(t->dtype), e->I) * e->O;
+    if (t->dtype == 0 && g_dense_bits == 0) return (int64_t)e->O * e->I * 2;
+    if (g_dense_bits == 8) return (int64_t)e->O * e->I + (int64_t)e->O * 4;
+    return (int64_t)e->O * e->I * 4;
+}
+
+/* How many experts a layer keeps: GEMMA4_EXPERT_CACHE, else every expert when they all fit in
+ * the RAM the dense part left (less GEMMA4_RESERVE_GB, 1.5 by default), else as many as fit,
+ * never fewer than top-k (a routing step's) */
+static void experts_init(Model *m) {
+    const Cfg *c = &m->c;
+    if (!c->moe) return;
+    const int64_t eb = emat_bytes(m, &m->L[0].mg[0]) + emat_bytes(m, &m->L[0].mu[0]) + emat_bytes(m, &m->L[0].md[0]);
+    int cap = env_int("GEMMA4_EXPERT_CACHE", 0);
+    const char *how = "GEMMA4_EXPERT_CACHE";
+    if (cap <= 0) {
+        const char *rs = getenv("GEMMA4_RESERVE_GB");
+        const double reserve = rs && *rs ? atof(rs) : 1.5;
+        const double avail = compat_mem_available_gb() - reserve;
+        const double per = (double)eb * c->n_layers / 1e9;   /* GB for one expert in every layer */
+        cap = per > 0 ? (int)(avail / per) : c->n_experts;
+        how = "sized from the RAM available";
+    }
+    if (cap > c->n_experts) cap = c->n_experts;
+    if (cap < c->topk) cap = c->topk;
+    m->ecap = cap;
+    for (int li = 0; li < c->n_layers; li++) {
+        ECache *ec = &m->L[li].ec;
+        ec->cap = cap; ec->n = 0;
+        ec->s = xcalloc((size_t)cap, sizeof(ESlot), "expert slots");
+        ec->where = xmalloc((size_t)c->n_experts * sizeof(int), "expert slots");
+        for (int e = 0; e < c->n_experts; e++) ec->where[e] = -1;
+    }
+    fprintf(stderr, "[gemma4] experts: %.2f MB each, %d of %d a layer kept in RAM (%s, at most %.2f GB), the rest "
+                    "read from the file when routed\n", eb / 1e6, cap, c->n_experts, how,
+            (double)eb * cap * c->n_layers / 1e9);
+}
+
+/* GEMMA4_EXPERT_DROP=1: an expert's bytes leave the page cache once read, so the next read of it
+ * comes from the disk, as on a machine whose RAM holds no more than the engine's own cache (and
+ * as the measurements of a small machine on a large one need) */
+static int g_edrop = -1;
+static void emat_drop(Model *m, const EMat *e) {
+    st_tensor *t = st_find(&m->S, e->name);
+    if (!t) return;
+    int64_t from, len;
+    if (st_is_ggml(t->dtype)) {
+        const int64_t rb = gq_row_bytes(st_ggml_type(t->dtype), e->I);
+        from = (e->off / e->I) * rb; len = rb * e->O;
+    } else {
+        const int64_t esz = st_dtype_esz(t->dtype);
+        from = e->off * esz; len = (int64_t)e->O * e->I * esz;
+    }
+    posix_fadvise(t->fd, t->off + from, len, POSIX_FADV_DONTNEED);
+}
+
+/* expert e of layer li, read into the layer's cache when it is not there (the least recently
+ * used slot gives way) */
+static const ESlot *expert_get(Model *m, int li, int e) {
+    Layer *l = &m->L[li];
+    ECache *ec = &l->ec;
+    m->clock++;
+    int si = ec->where[e];
+    if (si >= 0) { ec->s[si].used = m->clock; m->e_hits++; return &ec->s[si]; }
+    if (ec->n < ec->cap) si = ec->n++;
+    else {
+        si = 0;
+        for (int i = 1; i < ec->n; i++) if (ec->s[i].used < ec->s[si].used) si = i;
+        ESlot *v = &ec->s[si];
+        ec->where[v->eid] = -1;
+        dw_free(&v->g); dw_free(&v->u); dw_free(&v->d);
+    }
+    ESlot *sl = &ec->s[si];
+    const double t0 = now_s();
+    dw_load_at(&sl->g, &m->S, l->mg[e].name, l->mg[e].off, l->mg[e].O, l->mg[e].I);
+    dw_load_at(&sl->u, &m->S, l->mu[e].name, l->mu[e].off, l->mu[e].O, l->mu[e].I);
+    dw_load_at(&sl->d, &m->S, l->md[e].name, l->md[e].off, l->md[e].O, l->md[e].I);
+    if (g_edrop < 0) g_edrop = env_int("GEMMA4_EXPERT_DROP", 0);
+    if (g_edrop) { emat_drop(m, &l->mg[e]); emat_drop(m, &l->mu[e]); emat_drop(m, &l->md[e]); }
+    m->t_eread += now_s() - t0;
+    m->e_bytes += emat_bytes(m, &l->mg[e]) + emat_bytes(m, &l->mu[e]) + emat_bytes(m, &l->md[e]);
+    m->e_miss++;
+    sl->eid = e; sl->used = m->clock;
+    ec->where[e] = si;
+    return sl;
+}
+
 /* The routed experts of layer li over n rows: resid the attention's residual (what the router
  * reads), x2 the experts' normed input; out [n, H] */
 static void moe(Model *m, int li, const float *resid, const float *x2, int n, float *out) {
@@ -789,22 +906,37 @@ static void moe(Model *m, int li, const float *resid, const float *x2, int n, fl
         for (int k = 0; k < K; k++) wt[(size_t)t * K + k] = wt[(size_t)t * K + k] / sum * l->pes[sel[(size_t)t * K + k]];
         free(xr); free(pr);
     }
+    /* every routed expert once: its rows gathered, computed together; the outputs kept by
+     * (row, k) and summed in each row's top-k order, the order one row at a time sums them, so
+     * a row's result does not depend on the rows beside it in the block */
+    float *Y = xmalloc((size_t)n * K * H * sizeof(float), "expert outputs");
+    float *X = xmalloc((size_t)n * H * sizeof(float), "expert rows");
+    float *G = xmalloc((size_t)n * I * sizeof(float), "expert gate");
+    float *U = xmalloc((size_t)n * I * sizeof(float), "expert up");
+    float *D = xmalloc((size_t)n * H * sizeof(float), "expert down");
+    int *who = xmalloc((size_t)n * K * sizeof(int), "expert rows");
+    unsigned char *done = xcalloc((size_t)n * K, 1, "expert rows");
+    for (int a = 0; a < n * K; a++) {
+        if (done[a]) continue;
+        const int e = sel[a];
+        int cnt = 0;
+        for (int b = a; b < n * K; b++)
+            if (!done[b] && sel[b] == e) { who[cnt] = b; done[b] = 1; memcpy(X + (size_t)cnt * H, x2 + (size_t)(b / K) * H, (size_t)H * sizeof(float)); cnt++; }
+        const ESlot *sl = expert_get(m, li, e);
+        dw_matmul(G, X, cnt, &sl->g);
+        dw_matmul(U, X, cnt, &sl->u);
+        for (int64_t i = 0; i < (int64_t)cnt * I; i++) G[i] = gelu_tanh(G[i]) * U[i];
+        dw_matmul(D, G, cnt, &sl->d);
+        for (int r = 0; r < cnt; r++) memcpy(Y + (size_t)who[r] * H, D + (size_t)r * H, (size_t)H * sizeof(float));
+    }
     memset(out, 0, (size_t)n * H * sizeof(float));
-    float *g = xmalloc((size_t)I * sizeof(float), "expert gate");
-    float *u = xmalloc((size_t)I * sizeof(float), "expert up");
-    float *y = xmalloc((size_t)H * sizeof(float), "expert out");
     for (int t = 0; t < n; t++)
         for (int k = 0; k < K; k++) {
-            const int e = sel[(size_t)t * K + k];
-            dw_matmul(g, x2 + (size_t)t * H, 1, &l->eg[e]);
-            dw_matmul(u, x2 + (size_t)t * H, 1, &l->eu[e]);
-            for (int i = 0; i < I; i++) g[i] = gelu_tanh(g[i]) * u[i];
-            dw_matmul(y, g, 1, &l->ed[e]);
             float *o = out + (size_t)t * H;
-            const float w = wt[(size_t)t * K + k];
+            const float *y = Y + ((size_t)t * K + k) * H, w = wt[(size_t)t * K + k];
             for (int i = 0; i < H; i++) o[i] += y[i] * w;
         }
-    free(g); free(u); free(y); free(sel); free(wt);
+    free(Y); free(X); free(G); free(U); free(D); free(who); free(done); free(sel); free(wt);
 }
 
 /* The per-layer inputs of n tokens: [n, L, P] */
@@ -964,6 +1096,7 @@ int main(int argc, char **argv) {
     double t0 = now_s();
     model_load(m, dir);
     Cfg *c = &m->c;
+    experts_init(m);
     m->chunk = env_int("GEMMA4_CHUNK", 256);
     if (m->chunk < 1) m->chunk = 1;
     int ctx = env_int("GEMMA4_CTX", 8192);
@@ -1031,5 +1164,9 @@ int main(int argc, char **argv) {
     fprintf(stderr, "[gemma4] prefill %d tokens %.2fs (%.1f tok/s), decode %d tokens %.2fs (%.2f tok/s), rss %.2f GB\n",
             n, prefill_s, prefill_s > 0 ? n / prefill_s : 0.0, produced, decode_s,
             decode_s > 0 ? produced / decode_s : 0.0, rss_gb());
+    if (c->moe)
+        fprintf(stderr, "[gemma4] experts: %llu from the cache, %llu read (%.1f MB in %.2fs, %.0f MB/s)\n",
+                (unsigned long long)m->e_hits, (unsigned long long)m->e_miss, m->e_bytes / 1e6, m->t_eread,
+                m->t_eread > 0 ? m->e_bytes / 1e6 / m->t_eread : 0.0);
     return 0;
 }
