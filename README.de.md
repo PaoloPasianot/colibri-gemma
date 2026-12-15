@@ -257,6 +257,7 @@ bestimmt die Geschwindigkeit: eine schnelle NVMe hilft am meisten)
 | **DeepSeek V4.1 Flash** (552B): Vision und Tools, keine Konvertierung, aber eine einmalige Vorbereitung | 510 GB | etwa 18 GB plus der Expert-Cache (24.8 GB Spitze mit 8 pro Layer) | Vulkan | 0.21-0.24 tok/s (CPU-Server mit 16 Threads, der 68 % der Experts hält) |
 | **Hy4-Flash** | 220B-A12B | LatentMoE + Gated-MLA/DSA + SWA + iHC + Engram (hy4_flash, int4g64 / GGUF) |
 | **Ergo** | 1.1T-A55B | GQA, sliding window + global NoPE layers, relu² MoE with per-expert norms (ergo, the MXFP4 release as it is / GGUF, CPU and CUDA) |
+| **Gemma 4** | E2B-31B | sliding window + global layers with wider heads, per-layer embeddings and shared KV (E2B/E4B), MoE with the experts read from the file (26B-A4B); MedGemma 2 is one (gemma4, Google's release / GGUF, CPU) |
 
 <a id="from-a-gguf"></a>
 

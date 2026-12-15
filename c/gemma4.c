@@ -36,7 +36,7 @@
  * Held to transformers' own code through tools/make_gemma4_ref.py (the modeling file pinned
  * by SHA-256) on the tiny fixtures of tools/make_gemma4_tiny.py (tests/gemma4_tiny_harness.py).
  *
- * By hand: gemma4 <model dir> [--ids "1 2 3" | --prompt TEXT] [--ngen N]
+ * By hand: gemma4 <model dir> [--ids "1 2 3" | --prompt TEXT] [--ngen N] [experts a layer]
  *   GEMMA4_DENSE_BITS  0: the matrices as the checkpoint has them (the default; a GGUF's blocks
  *                      always are), 8: int8 rows, 32: f32 (the oracle's)
  *   GEMMA4_CTX         the context (default 8192)
@@ -46,6 +46,9 @@
  *                      the RAM the dense part leaves less GEMMA4_RESERVE_GB (1.5): the rest are read
  *                      from the file when the router picks them, the least recently used giving way
  *   GEMMA4_EXPERT_DROP 1: an expert read leaves the page cache (a small machine measured on a big one)
+ *   SERVE=1            the gateway's protocol on stdin/stdout (coli serve), CTX the context
+ *   GEMMA4_RING_SPARE  rows a sliding layer keeps past window + chunk (512): how far back into the
+ *                      previous turn a served prompt can diverge and still reuse the state
  *
  * MedGemma 2 26B-A4B (Unsloth's UD-Q4_K_XL, 17 GB, 14.4 GB of it routed experts) on a 4-core Xeon
  * with the experts read from the file (GEMMA4_EXPERT_DROP=1, cold): 16 experts a layer, 4.3 GB of
@@ -76,6 +79,9 @@
 #include "omp_tune.h"
 #include "tok.h"
 #include "stop_ids.h"
+#include "kv_prefix.h"
+#include "serve_codec.h"
+#include "serve_poll.h"
 
 #define G4_MAX_LAYERS 128
 #define G4_MAX_TOPK 16
@@ -493,7 +499,8 @@ typedef struct {
     float *norm, *ple_norm;
     float embed_scale, ple_scale, ple_proj_scale, router_root;
     float inv_swa[G4_MAX_HEAD / 2], inv_full[G4_MAX_HEAD / 2];
-    int ctx, pos, chunk;
+    int ctx, pos, chunk, spare;   /* spare: a sliding ring's rows past window + chunk (a turn's rewind) */
+    kv_prefix kvp;                /* the ids the state was built from, position by position */
     int ecap;                     /* experts a layer keeps (GEMMA4_EXPERT_CACHE, or sized from the RAM) */
     uint64_t clock, e_hits, e_miss, e_bytes;
     double t_eread;
@@ -542,19 +549,40 @@ static void kv_alloc(Model *m, int ctx) {
         if (c->src[li] != li) continue;   /* it reads its producer's */
         const size_t kd = (size_t)c->kvh[li] * c->hd[li];
         /* a sliding layer's ring: the window and a prefill block past it, so a block's rows go in
-         * before any is read and every key its rows see is still there */
-        l->rows = c->global[li] ? ctx : (c->window + m->chunk < ctx ? c->window + m->chunk : ctx);
+         * before any is read and every key its rows see is still there, and `spare` rows more, so a
+         * served turn can go back that far into the previous one (kv_rewind) */
+        const int want = c->window + m->chunk + m->spare;
+        l->rows = c->global[li] ? ctx : (want < ctx ? want : ctx);
         l->K = xmalloc((size_t)l->rows * kd * sizeof(float), "K cache");
         l->V = xmalloc((size_t)l->rows * kd * sizeof(float), "V cache");
         l->ring_pos = xmalloc((size_t)l->rows * sizeof(int), "ring positions");
         for (int r = 0; r < l->rows; r++) l->ring_pos[r] = -1;
     }
+    kv_prefix_alloc(&m->kvp, ctx);
 }
 
 static void model_reset(Model *m) {
     for (int li = 0; li < m->c.n_layers; li++)
         if (m->L[li].ring_pos) for (int r = 0; r < m->L[li].rows; r++) m->L[li].ring_pos[r] = -1;
     m->pos = 0;
+    kv_prefix_clear(&m->kvp);
+}
+
+/* Go back to position `keep` (< m->pos): the global layers hold every position, a sliding layer
+ * its last `rows`; going back is exact when every position the next row's window reads,
+ * [keep - window + 1, keep), is still in each ring. 1 when done, 0 when the state must start over. */
+static int kv_rewind(Model *m, int keep) {
+    const Cfg *c = &m->c;
+    if (keep < 0 || keep > m->pos) return 0;
+    const int jmin = keep - c->window + 1 > 0 ? keep - c->window + 1 : 0;
+    for (int li = 0; li < c->n_layers; li++) {
+        const Layer *l = &m->L[li];
+        if (c->src[li] != li || c->global[li] || keep == 0) continue;
+        if (jmin < m->pos - l->rows) return 0;
+    }
+    m->pos = keep;
+    if (m->kvp.len > keep) m->kvp.len = keep;
+    return 1;
 }
 
 /* the text model's prefix: Gemma4ForCausalLM's "model.", the multimodal release's
@@ -1025,6 +1053,7 @@ static void forward(Model *m, const int *ids, int n, float *logits, int all_rows
             for (int64_t i = 0; i < (int64_t)rows * c->vocab; i++) logits[i] = tanhf(logits[i] / cap) * cap;
         }
     }
+    kv_prefix_record(&m->kvp, ids, m->pos, n);
     m->pos += n;
     free(h); free(xn); free(a); free(b); free(pli); free(pg);
 }
@@ -1046,13 +1075,148 @@ static int argmax(const float *x, int n) {
     return b;
 }
 
-static int sample(const float *logits, int vocab, float temperature) {
+/* temperature 0: the argmax; else softmax(logits / temperature), the smallest set of tokens whose
+ * probability reaches top_p (1: all of them), one drawn from it */
+typedef struct { float p; int id; } ProbId;
+static int prob_desc(const void *a, const void *b) {
+    const float x = ((const ProbId *)a)->p, y = ((const ProbId *)b)->p;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+static int sample(const float *logits, int vocab, float temperature, float top_p) {
     if (!(temperature > 0)) return argmax(logits, vocab);
-    double mx = logits[argmax(logits, vocab)], sum = 0;
-    for (int i = 0; i < vocab; i++) sum += exp((logits[i] - mx) / temperature);
+    const double mx = logits[argmax(logits, vocab)];
+    ProbId *pr = xmalloc((size_t)vocab * sizeof(ProbId), "sampling");
+    double sum = 0;
+    for (int i = 0; i < vocab; i++) { pr[i].p = (float)exp((logits[i] - mx) / temperature); pr[i].id = i; sum += pr[i].p; }
+    int n = vocab;
+    if (top_p > 0 && top_p < 1) {
+        qsort(pr, (size_t)vocab, sizeof(ProbId), prob_desc);
+        double acc = 0;
+        for (n = 0; n < vocab; n++) { acc += pr[n].p / sum; if (acc >= top_p) { n++; break; } }
+        if (n > vocab) n = vocab;
+        sum = 0;
+        for (int i = 0; i < n; i++) sum += pr[i].p;
+    }
     double r = (double)rand() / ((double)RAND_MAX + 1.0) * sum;
-    for (int i = 0; i < vocab; i++) { r -= exp((logits[i] - mx) / temperature); if (r <= 0) return i; }
-    return vocab - 1;
+    int out = pr[n - 1].id;
+    for (int i = 0; i < n; i++) { r -= pr[i].p; if (r <= 0) { out = pr[i].id; break; } }
+    free(pr);
+    return out;
+}
+
+/* ------------------------------------------------------------------ serve ---- */
+
+/* SERVE=1: the gateway's protocol (docs/serve_protocol.md): READY, then SUBMIT frames with the
+ * rendered prompt, DATA frames a decoded token each, DONE with the turn's numbers. One
+ * conversation at a time: a turn whose prompt begins with the ids the state holds reads only what
+ * is new, and one that leaves it further back goes back there when the sliding rings still hold
+ * what that position needs (kv_rewind), else starts over. */
+static const ColiServeWireProfile g4_wire = {
+    .max_header_bytes = 511,
+    .max_payload_bytes = 1u << 26,
+    .max_extension_bytes = 0,
+    .max_tokens = 1 << 20,
+    .require_exact_lf = 1,
+    .require_finite_sampling = 1,
+    .allow_extension_bytes = 1,
+};
+
+static int serve_budget(int prompt, int requested, int context) {
+    if (prompt < 1 || prompt > context) return -1;
+    const int budget = requested > 0 ? requested : 256, room = context - prompt;
+    if (room == 0) return -1;
+    return budget < room ? budget : room;
+}
+
+static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
+    const Cfg *c = &m->c;
+    coli_serve_stdio_init();
+    int eos[8];
+    const int n_eos = coli_load_stop_ids(dir, eos, 8, NULL);
+    coli_serve_write_ready_caps(stdout, rss_gb(), "vision=0");
+    float *logits = xmalloc((size_t)c->vocab * sizeof(float), "logits");
+    int *ids = xmalloc(((size_t)m->ctx + 1) * sizeof(int), "prompt ids");
+    char piece[512];
+    for (;;) {
+        ColiServeCommand cmd;
+        ColiServeReadResult result = coli_serve_read_command(stdin, &g4_wire, &cmd);
+        if (result == COLI_SERVE_READ_EOF || result == COLI_SERVE_READ_BAD_FRAME) break;
+        if (result == COLI_SERVE_READ_NOMEM) { coli_serve_write_error(stdout, cmd.id, "out of memory"); break; }
+        if (result == COLI_SERVE_READ_BAD_REQUEST) {
+            if (cmd.kind == COLI_SERVE_COMMAND_SUBMIT) coli_serve_write_error(stdout, cmd.id, "bad submit header");
+            coli_serve_command_dispose(&cmd);
+            continue;
+        }
+        if (cmd.kind != COLI_SERVE_COMMAND_SUBMIT) {
+            if (cmd.kind == COLI_SERVE_COMMAND_CANCEL) coli_serve_write_error(stdout, cmd.id, "NOT_FOUND");
+            else if (cmd.kind == COLI_SERVE_COMMAND_IMAGE) coli_serve_write_error(stdout, cmd.id, "this Gemma 4 engine reads text only");
+            coli_serve_command_dispose(&cmd);
+            continue;
+        }
+        if (cmd.logprobs > 0) {
+            coli_serve_write_error(stdout, cmd.id, "NOT_SUPPORTED logprobs");
+            coli_serve_command_dispose(&cmd);
+            continue;
+        }
+        const double started = now_s();
+        const uint64_t hits0 = m->e_hits, miss0 = m->e_miss;
+        const int n_prompt = tok_encode(tokenizer, (const char *)cmd.payload, (int)cmd.payload_bytes, ids, m->ctx + 1);
+        const int budget = serve_budget(n_prompt, cmd.max_tokens, m->ctx);
+        if (budget < 0) {
+            char message[160];
+            snprintf(message, sizeof(message), "CONTEXT_EXCEEDED prompt_tokens=%d requested=%d capacity=%d",
+                     n_prompt, cmd.max_tokens, m->ctx);
+            coli_serve_write_error(stdout, cmd.id, n_prompt < 1 ? "EMPTY_PROMPT" : message);
+            coli_serve_command_dispose(&cmd);
+            continue;
+        }
+        /* how much of the state this prompt can keep: the ids they share, less one so a row is fed */
+        int keep = 0;
+        if (env_int("COLI_KV_PREFIX", 1) && !m->kvp.tainted) {
+            const int lim = m->kvp.len < n_prompt - 1 ? m->kvp.len : n_prompt - 1;
+            while (keep < lim && m->kvp.fed[keep] == ids[keep]) keep++;
+        }
+        if (keep < m->pos && !kv_rewind(m, keep)) keep = 0;
+        if (keep == 0) model_reset(m);
+        if (getenv("COLI_PREFIX_LOG"))
+            fprintf(stderr, "[PREFIX] reusing %d of %d prompt tokens\n", keep, n_prompt);
+        coli_serve_write_accept(stdout, cmd.id, n_prompt);
+        prefill(m, ids + keep, n_prompt - keep, logits, NULL);
+        int emitted = 0, limited = 1, cancelled = 0, done_early = 0;
+        while (emitted < budget && !cancelled && !done_early) {
+            const int token = sample(logits, c->vocab, cmd.temperature, cmd.top_p);
+            int stop = 0;
+            for (int i = 0; i < n_eos; i++) stop |= token == eos[i];
+            if (stop) { limited = 0; break; }
+            const int written = tok_decode(tokenizer, &token, 1, piece, (int)sizeof(piece));
+            if (written > 0) coli_serve_write_data(stdout, cmd.id, piece, (size_t)written);
+            emitted++;
+            while (coli_serve_stdin_ready()) {
+                ColiServeCommand control;
+                ColiServeReadResult inner = coli_serve_read_command(stdin, &g4_wire, &control);
+                if (inner == COLI_SERVE_READ_EOF) { done_early = 1; break; }
+                if (control.kind == COLI_SERVE_COMMAND_CANCEL && !strcmp(control.id, cmd.id)) cancelled = 1;
+                else if (control.kind == COLI_SERVE_COMMAND_STOP && !strcmp(control.id, cmd.id)) { limited = 0; done_early = 1; }
+                else if (control.kind == COLI_SERVE_COMMAND_SUBMIT) coli_serve_write_error(stdout, control.id, "SLOT_BUSY");
+                coli_serve_command_dispose(&control);
+            }
+            if (cancelled || done_early || emitted >= budget) break;
+            forward(m, &token, 1, logits, 0);
+        }
+        if (cancelled) {
+            coli_serve_write_error(stdout, cmd.id, "CANCELLED");
+            coli_serve_command_dispose(&cmd);
+            continue;
+        }
+        const double wall = now_s() - started;
+        const uint64_t th = m->e_hits - hits0, tm = m->e_miss - miss0;
+        ColiServeDone done = { emitted, wall > 0 ? emitted / wall : 0.0,
+                               (th + tm) ? 100.0 * th / (double)(th + tm) : 0.0, rss_gb(), n_prompt, limited };
+        coli_serve_write_done(stdout, cmd.id, &done);
+        fflush(stdout);
+        coli_serve_command_dispose(&cmd);
+    }
+    free(ids); free(logits);
 }
 
 /* ------------------------------------------------------------------- main ---- */
@@ -1086,6 +1250,14 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--prompt") && i + 1 < argc) prompt = argv[++i];
         else if (!strcmp(argv[i], "--ngen") && i + 1 < argc) ngen = coli_arg_int(argv[++i], "--ngen");
         else if (is_dir(argv[i])) dir = argv[i];
+        else if (argv[i][0] >= '0' && argv[i][0] <= '9') {
+            /* the gateway's argument: the experts a layer keeps (0: sized from the RAM) */
+            const int cap = coli_arg_int(argv[i], "cache/layer");
+            if (cap > 0 && !getenv("GEMMA4_EXPERT_CACHE")) {
+                char v[32]; snprintf(v, sizeof(v), "%d", cap);
+                setenv("GEMMA4_EXPERT_CACHE", v, 1);
+            }
+        }
         else { fprintf(stderr, "[gemma4] unknown argument %s\n", argv[i]); return 2; }
     }
     if (!dir) {
@@ -1099,7 +1271,10 @@ int main(int argc, char **argv) {
     experts_init(m);
     m->chunk = env_int("GEMMA4_CHUNK", 256);
     if (m->chunk < 1) m->chunk = 1;
-    int ctx = env_int("GEMMA4_CTX", 8192);
+    m->spare = env_int("GEMMA4_RING_SPARE", 512);
+    if (m->spare < 0) m->spare = 0;
+    /* the gateway sets CTX (the family's context_env); GEMMA4_CTX by hand */
+    int ctx = env_int("CTX", env_int("GEMMA4_CTX", 8192));
     if (ctx > c->max_positions) ctx = c->max_positions;
     if (ctx < 2) ctx = 2;
     kv_alloc(m, ctx);
@@ -1119,6 +1294,14 @@ int main(int argc, char **argv) {
     if (have_tok) tok_load(&tokenizer, tok_path);
     const char *seed = getenv("SEED");
     srand(seed ? (unsigned)strtoul(seed, NULL, 10) : (unsigned)time(NULL));
+    if (env_int("SERVE", 0)) {
+        if (!have_tok) { fprintf(stderr, "[gemma4] SERVE needs %s\n", tok_path); return 1; }
+        const char *ks = getenv("KV_SLOTS");
+        if (ks && *ks && atoi(ks) > 1)
+            fprintf(stderr, "[gemma4] KV_SLOTS=%s: this engine serves one conversation at a time; the others wait\n", ks);
+        serve_loop(m, &tokenizer, dir);
+        return 0;
+    }
 
     int *ids = xmalloc(((size_t)m->ctx + 1) * sizeof(int), "ids");
     int n = 0;
@@ -1146,7 +1329,7 @@ int main(int argc, char **argv) {
     int produced = 0;
     char piece[512];
     for (int g = 0; g < ngen; g++) {
-        const int token = sample(logits, c->vocab, temperature);
+        const int token = sample(logits, c->vocab, temperature, 1.0f);
         int stop = 0;
         for (int i = 0; i < n_eos; i++) stop |= token == eos[i];
         if (have_tok && !ids_text) {

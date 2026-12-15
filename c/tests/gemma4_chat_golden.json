@@ -1,0 +1,834 @@
+{
+ "template_sha256": "241c50d86bdfe5e43307da87f559cd2416aacd67a8de46c15acc0105ef2200b7",
+ "cases": {
+  "user": {
+   "input": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Ciao, come stai?"
+     }
+    ]
+   },
+   "output": "<bos><|turn>user\nCiao, come stai?<turn|>\n<|turn>model\n"
+  },
+  "system_user": {
+   "input": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "  Sei un assistente per medici.  "
+     },
+     {
+      "role": "user",
+      "content": "Riassumi il referto."
+     }
+    ]
+   },
+   "output": "<bos><|turn>system\nSei un assistente per medici.<turn|>\n<|turn>user\nRiassumi il referto.<turn|>\n<|turn>model\n"
+  },
+  "developer_first": {
+   "input": {
+    "messages": [
+     {
+      "role": "developer",
+      "content": "Rispondi in italiano."
+     },
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ]
+   },
+   "output": "<bos><|turn>system\nRispondi in italiano.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
+  },
+  "multi_turn": {
+   "input": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Cos'è l'HbA1c?"
+     },
+     {
+      "role": "assistant",
+      "content": "  È l'emoglobina glicata.  "
+     },
+     {
+      "role": "user",
+      "content": "E il valore normale?"
+     }
+    ]
+   },
+   "output": "<bos><|turn>user\nCos'è l'HbA1c?<turn|>\n<|turn>model\nÈ l'emoglobina glicata.<turn|>\n<|turn>user\nE il valore normale?<turn|>\n<|turn>model\n"
+  },
+  "thinking": {
+   "input": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "2+2?"
+     }
+    ],
+    "enable_thinking": true
+   },
+   "output": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\n2+2?<turn|>\n<|turn>model\n"
+  },
+  "thinking_system": {
+   "input": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "Be brief."
+     },
+     {
+      "role": "user",
+      "content": "2+2?"
+     }
+    ],
+    "enable_thinking": true
+   },
+   "output": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\n2+2?<turn|>\n<|turn>model\n"
+  },
+  "past_thinking_stripped": {
+   "input": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q1"
+     },
+     {
+      "role": "assistant",
+      "content": "<|channel>thought\nreasoning here<channel|>The answer."
+     },
+     {
+      "role": "user",
+      "content": "q2"
+     }
+    ]
+   },
+   "output": "<bos><|turn>user\nq1<turn|>\n<|turn>model\nThe answer.<turn|>\n<|turn>user\nq2<turn|>\n<|turn>model\n"
+  },
+  "reasoning_content_after_last_user": {
+   "input": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q1"
+     },
+     {
+      "role": "assistant",
+      "content": "partial",
+      "reasoning_content": "my thoughts"
+     }
+    ],
+    "add_generation_prompt": false
+   },
+   "output": "<bos><|turn>user\nq1<turn|>\n<|turn>model\n<|channel>thought\nmy thoughts\n<channel|>partial<turn|>\n"
+  },
+  "reasoning_content_before_last_user": {
+   "input": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q1"
+     },
+     {
+      "role": "assistant",
+      "content": "a1",
+      "reasoning_content": "old thoughts"
+     },
+     {
+      "role": "user",
+      "content": "q2"
+     }
+    ]
+   },
+   "output": "<bos><|turn>user\nq1<turn|>\n<|turn>model\na1<turn|>\n<|turn>user\nq2<turn|>\n<|turn>model\n"
+  },
+  "tools_declared": {
+   "input": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Che tempo fa a Roma?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Current weather in a city",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "The city"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "celsius",
+           "fahrenheit"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "developer__shell",
+       "description": "Run a shell command and return its output.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "command": {
+          "type": "string",
+          "description": "the command"
+         },
+         "timeout": {
+          "type": "integer",
+          "description": "seconds",
+          "nullable": true
+         }
+        },
+        "required": [
+         "command"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "output": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather in a city<|\"|>,parameters:{properties:{city:{description:<|\"|>The city<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>celsius<|\"|>,<|\"|>fahrenheit<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:developer__shell{description:<|\"|>Run a shell command and return its output.<|\"|>,parameters:{properties:{command:{description:<|\"|>the command<|\"|>,type:<|\"|>STRING<|\"|>},timeout:{description:<|\"|>seconds<|\"|>,nullable:true,type:<|\"|>INTEGER<|\"|>}},required:[<|\"|>command<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nChe tempo fa a Roma?<turn|>\n<|turn>model\n"
+  },
+  "tools_rich_schema": {
+   "input": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "save it"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "save_report",
+       "description": "Save a structured lab report",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "patient_id": {
+          "type": "string"
+         },
+         "values": {
+          "type": "array",
+          "description": "the lab values",
+          "items": {
+           "type": "object",
+           "properties": {
+            "name": {
+             "type": "string"
+            },
+            "value": {
+             "type": "number"
+            },
+            "flag": {
+             "type": "string",
+             "enum": [
+              "low",
+              "normal",
+              "high"
+             ]
+            }
+           },
+           "required": [
+            "name",
+            "value"
+           ]
+          }
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         },
+         "urgent": {
+          "type": "boolean"
+         },
+         "meta": {
+          "type": "object",
+          "properties": {
+           "source": {
+            "type": "string"
+           }
+          }
+         },
+         "Zeta": {
+          "description": "no type at all"
+         }
+        },
+        "required": [
+         "patient_id",
+         "values"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "now",
+       "description": "The time"
+      }
+     }
+    ]
+   },
+   "output": "<bos><|turn>system\n<|tool>declaration:save_report{description:<|\"|>Save a structured lab report<|\"|>,parameters:{properties:{meta:{properties:{source:{type:<|\"|>STRING<|\"|>}},type:<|\"|>OBJECT<|\"|>},patient_id:{type:<|\"|>STRING<|\"|>},tags:{items:{type:<|\"|>STRING<|\"|>},type:<|\"|>ARRAY<|\"|>},urgent:{type:<|\"|>BOOLEAN<|\"|>},values:{description:<|\"|>the lab values<|\"|>,items:{properties:{flag:{enum:[<|\"|>low<|\"|>,<|\"|>normal<|\"|>,<|\"|>high<|\"|>],type:<|\"|>STRING<|\"|>},name:{type:<|\"|>STRING<|\"|>},value:{type:<|\"|>NUMBER<|\"|>}},required:[<|\"|>name<|\"|>,<|\"|>value<|\"|>],type:<|\"|>OBJECT<|\"|>},type:<|\"|>ARRAY<|\"|>},Zeta:{description:<|\"|>no type at all<|\"|>,type:<|\"|><|\"|>}},required:[<|\"|>patient_id<|\"|>,<|\"|>values<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:now{description:<|\"|>The time<|\"|>}<tool|><turn|>\n<|turn>user\nsave it<turn|>\n<|turn>model\n"
+  },
+  "tools_with_system": {
+   "input": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You can call tools."
+     },
+     {
+      "role": "user",
+      "content": "ls"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "developer__shell",
+       "description": "Run a shell command and return its output.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "command": {
+          "type": "string",
+          "description": "the command"
+         },
+         "timeout": {
+          "type": "integer",
+          "description": "seconds",
+          "nullable": true
+         }
+        },
+        "required": [
+         "command"
+        ]
+       }
+      }
+     }
+    ],
+    "enable_thinking": true
+   },
+   "output": "<bos><|turn>system\n<|think|>\nYou can call tools.<|tool>declaration:developer__shell{description:<|\"|>Run a shell command and return its output.<|\"|>,parameters:{properties:{command:{description:<|\"|>the command<|\"|>,type:<|\"|>STRING<|\"|>},timeout:{description:<|\"|>seconds<|\"|>,nullable:true,type:<|\"|>INTEGER<|\"|>}},required:[<|\"|>command<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nls<turn|>\n<|turn>model\n"
+  },
+  "tool_call_and_response": {
+   "input": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Che tempo fa a Roma?"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "Roma",
+          "unit": "celsius"
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "18 gradi, sereno"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Current weather in a city",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "The city"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "celsius",
+           "fahrenheit"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "output": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather in a city<|\"|>,parameters:{properties:{city:{description:<|\"|>The city<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>celsius<|\"|>,<|\"|>fahrenheit<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nChe tempo fa a Roma?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Roma<|\"|>,unit:<|\"|>celsius<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>18 gradi, sereno<|\"|>}<tool_response|>"
+  },
+  "tool_response_thinking": {
+   "input": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Che tempo fa a Roma?"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "Roma"
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "18 gradi"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Current weather in a city",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "The city"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "celsius",
+           "fahrenheit"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ],
+    "enable_thinking": true
+   },
+   "output": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Current weather in a city<|\"|>,parameters:{properties:{city:{description:<|\"|>The city<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>celsius<|\"|>,<|\"|>fahrenheit<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nChe tempo fa a Roma?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Roma<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>18 gradi<|\"|>}<tool_response|><|channel>thought\n"
+  },
+  "tool_full_exchange": {
+   "input": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Che tempo fa a Roma e a Milano?"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "a",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "Roma"
+         }
+        }
+       },
+       {
+        "id": "b",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "Milano"
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "a",
+      "content": "18"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "b",
+      "content": [
+       {
+        "type": "text",
+        "text": "12"
+       },
+       {
+        "type": "text",
+        "text": " gradi"
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": "Roma 18, Milano 12."
+     },
+     {
+      "role": "user",
+      "content": "Grazie"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Current weather in a city",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "The city"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "celsius",
+           "fahrenheit"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "output": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather in a city<|\"|>,parameters:{properties:{city:{description:<|\"|>The city<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>celsius<|\"|>,<|\"|>fahrenheit<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nChe tempo fa a Roma e a Milano?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Roma<|\"|>}<tool_call|><|tool_call>call:get_weather{city:<|\"|>Milano<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>18<|\"|>}<tool_response|><|tool_response>response:get_weather{value:<|\"|>12 gradi<|\"|>}<tool_response|>Roma 18, Milano 12.<turn|>\n<|turn>user\nGrazie<turn|>\n<|turn>model\n"
+  },
+  "tool_call_unanswered": {
+   "input": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "ls"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "x",
+        "type": "function",
+        "function": {
+         "name": "developer__shell",
+         "arguments": {
+          "command": "ls -la",
+          "timeout": 30
+         }
+        }
+       }
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "developer__shell",
+       "description": "Run a shell command and return its output.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "command": {
+          "type": "string",
+          "description": "the command"
+         },
+         "timeout": {
+          "type": "integer",
+          "description": "seconds",
+          "nullable": true
+         }
+        },
+        "required": [
+         "command"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "output": "<bos><|turn>system\n<|tool>declaration:developer__shell{description:<|\"|>Run a shell command and return its output.<|\"|>,parameters:{properties:{command:{description:<|\"|>the command<|\"|>,type:<|\"|>STRING<|\"|>},timeout:{description:<|\"|>seconds<|\"|>,nullable:true,type:<|\"|>INTEGER<|\"|>}},required:[<|\"|>command<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nls<turn|>\n<|turn>model\n<|tool_call>call:developer__shell{command:<|\"|>ls -la<|\"|>,timeout:30}<tool_call|><|tool_response>"
+  },
+  "tool_args_values": {
+   "input": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "save"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "y",
+        "type": "function",
+        "function": {
+         "name": "save_report",
+         "arguments": {
+          "patient_id": "A-1",
+          "values": [
+           {
+            "name": "HbA1c",
+            "value": 8.1,
+            "flag": "high"
+           },
+           {
+            "name": "Hb",
+            "value": 11,
+            "flag": null
+           }
+          ],
+          "tags": [
+           "diabete",
+           "controllo"
+          ],
+          "urgent": false,
+          "meta": {
+           "source": "lab"
+          }
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "y",
+      "content": "ok"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "save_report",
+       "description": "Save a structured lab report",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "patient_id": {
+          "type": "string"
+         },
+         "values": {
+          "type": "array",
+          "description": "the lab values",
+          "items": {
+           "type": "object",
+           "properties": {
+            "name": {
+             "type": "string"
+            },
+            "value": {
+             "type": "number"
+            },
+            "flag": {
+             "type": "string",
+             "enum": [
+              "low",
+              "normal",
+              "high"
+             ]
+            }
+           },
+           "required": [
+            "name",
+            "value"
+           ]
+          }
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         },
+         "urgent": {
+          "type": "boolean"
+         },
+         "meta": {
+          "type": "object",
+          "properties": {
+           "source": {
+            "type": "string"
+           }
+          }
+         },
+         "Zeta": {
+          "description": "no type at all"
+         }
+        },
+        "required": [
+         "patient_id",
+         "values"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "output": "<bos><|turn>system\n<|tool>declaration:save_report{description:<|\"|>Save a structured lab report<|\"|>,parameters:{properties:{meta:{properties:{source:{type:<|\"|>STRING<|\"|>}},type:<|\"|>OBJECT<|\"|>},patient_id:{type:<|\"|>STRING<|\"|>},tags:{items:{type:<|\"|>STRING<|\"|>},type:<|\"|>ARRAY<|\"|>},urgent:{type:<|\"|>BOOLEAN<|\"|>},values:{description:<|\"|>the lab values<|\"|>,items:{properties:{flag:{enum:[<|\"|>low<|\"|>,<|\"|>normal<|\"|>,<|\"|>high<|\"|>],type:<|\"|>STRING<|\"|>},name:{type:<|\"|>STRING<|\"|>},value:{type:<|\"|>NUMBER<|\"|>}},required:[<|\"|>name<|\"|>,<|\"|>value<|\"|>],type:<|\"|>OBJECT<|\"|>},type:<|\"|>ARRAY<|\"|>},Zeta:{description:<|\"|>no type at all<|\"|>,type:<|\"|><|\"|>}},required:[<|\"|>patient_id<|\"|>,<|\"|>values<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nsave<turn|>\n<|turn>model\n<|tool_call>call:save_report{meta:{source:<|\"|>lab<|\"|>},patient_id:<|\"|>A-1<|\"|>,tags:[<|\"|>diabete<|\"|>,<|\"|>controllo<|\"|>],urgent:false,values:[{flag:<|\"|>high<|\"|>,name:<|\"|>HbA1c<|\"|>,value:8.1},{flag:null,name:<|\"|>Hb<|\"|>,value:11}]}<tool_call|><|tool_response>response:save_report{value:<|\"|>ok<|\"|>}<tool_response|>"
+  },
+  "tool_args_plain_string": {
+   "input": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "now"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "z",
+        "type": "function",
+        "function": {
+         "name": "now",
+         "arguments": "zone:<|\"|>CET<|\"|>"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "z",
+      "content": "10:00"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "now",
+       "description": "The time"
+      }
+     }
+    ]
+   },
+   "output": "<bos><|turn>system\n<|tool>declaration:now{description:<|\"|>The time<|\"|>}<tool|><turn|>\n<|turn>user\nnow<turn|>\n<|turn>model\n<|tool_call>call:now{zone:<|\"|>CET<|\"|>}<tool_call|><|tool_response>response:now{value:<|\"|>10:00<|\"|>}<tool_response|>"
+  },
+  "content_parts": {
+   "input": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "  Descrivi  "
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "x"
+        }
+       },
+       {
+        "type": "text",
+        "text": " questo"
+       }
+      ]
+     }
+    ]
+   },
+   "output": "<bos><|turn>user\nDescrivi<|image|>questo<turn|>\n<|turn>model\n"
+  },
+  "assistant_continues": {
+   "input": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "first part"
+     },
+     {
+      "role": "assistant",
+      "content": "second part"
+     }
+    ]
+   },
+   "output": "<bos><|turn>user\nq<turn|>\n<|turn>model\nfirst partsecond part<turn|>\n<|turn>model\n"
+  },
+  "no_generation_prompt": {
+   "input": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "a"
+     }
+    ],
+    "add_generation_prompt": false
+   },
+   "output": "<bos><|turn>user\nq<turn|>\n<|turn>model\na<turn|>\n"
+  },
+  "empty": {
+   "input": {
+    "messages": []
+   },
+   "output": "<bos><|turn>model\n"
+  }
+ }
+}

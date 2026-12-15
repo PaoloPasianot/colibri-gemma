@@ -633,7 +633,7 @@ jobs:
         run: |
           cd c
           rc=0
-          ENGINES="colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash ergo mimo qwenimage laya gliner_decide"
+          ENGINES="colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash ergo gemma4 mimo qwenimage laya gliner_decide"
           if [ "${{ matrix.v4 }}" = "1" ]; then ENGINES="$ENGINES deepseek-v4"; fi
           # -j: deepseek-v4 is a dozen units, and the macOS and Windows runners have the cores
           # (one engine a call, so a failure still names its engine)
@@ -1702,6 +1702,19 @@ jobs:
         run: make -C c ergo-tiny-check
       - name: The prefix store against a cold engine
         run: make -C c ergo-tiny-serve-check
+
+  gemma4-tiny-check:
+    name: Gemma 4 tiny oracles (vs transformers' Gemma 4), E4B and 26B-A4B shapes, and their GGUFs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the fixture generator's one dependency
+        run: pip install numpy
+      - name: Generate the fixtures, build gemma4, compare with the committed references
+        run: make -C c gemma4-tiny-check
 
   gliner-decide-tiny-check:
     name: GLiNER2.5-Decide tiny oracle (vs the gliner2 package) and POST /v1/systemone end to end

@@ -1338,6 +1338,8 @@ def _parse_family_tool_calls(reply, tools, tool_reply, track_spans):
         return parse_hy4_flash_tool_calls(reply, tools) + (None, None)
     if ARCH == "ergo":
         return parse_ergo_tool_calls(reply, tools) + (None, None)
+    if ARCH == "gemma4":
+        return parse_gemma4_tool_calls(reply, tools) + (None, None)
     return _parse_tool_calls(reply, tools, track_spans)
 
 
@@ -1361,6 +1363,8 @@ def _tool_stream_markers():
         return (HY4_TOOL_CALLS_OPEN, HY4_TOOL_CALL_OPEN)
     if ARCH == "ergo":
         return (ERGO_TOOL_OPEN,)
+    if ARCH == "gemma4":
+        return (GEMMA4_CALL_OPEN,)
     return (BOX_START,)
 
 
@@ -5851,6 +5855,459 @@ def parse_ergo_tool_calls(reply, tools=None):
     return "".join(content).strip(), calls
 
 
+# ---- Google Gemma 4 (MedGemma 2) ----------------------------------------------------------
+# Gemma 4's chat format (its chat_template.jinja): turns `<|turn>role\n...<turn|>\n`, the model's
+# role `model`; a system turn first when there is a system message, tools, or thinking (`<|think|>`
+# at its top); tools declared as `<|tool>declaration:name{...}<tool|>` in Google's own notation
+# (strings between <|"|> markers, keys bare); a call `<|tool_call>call:name{key:value,...}<tool_call|>`,
+# its answer `<|tool_response>response:name{...}<tool_response|>` in the same turn, after which the
+# model goes on without a new cue; reasoning `<|channel>thought\n...<channel|>`, dropped from past
+# turns. render_chat_gemma4 is the template's branch for branch (tests/test_gemma4_chat_template.py
+# holds it to the template's own output, tools/make_gemma4_chat_golden.py).
+GEMMA4_TURN_OPEN, GEMMA4_TURN_CLOSE = "<|turn>", "<turn|>"
+GEMMA4_THINK = "<|think|>"
+GEMMA4_CHANNEL_OPEN, GEMMA4_CHANNEL_CLOSE = "<|channel>", "<channel|>"
+GEMMA4_THOUGHT_OPEN = GEMMA4_CHANNEL_OPEN + "thought\n"
+GEMMA4_TOOL_OPEN, GEMMA4_TOOL_CLOSE = "<|tool>", "<tool|>"
+GEMMA4_CALL_OPEN, GEMMA4_CALL_CLOSE = "<|tool_call>", "<tool_call|>"
+GEMMA4_RESPONSE_OPEN, GEMMA4_RESPONSE_CLOSE = "<|tool_response>", "<tool_response|>"
+GEMMA4_Q = '<|"|>'
+DEFAULT_GEMMA4_CHAT_STOP_SEQUENCES = (GEMMA4_TURN_CLOSE, GEMMA4_RESPONSE_OPEN, "<eos>")
+
+
+def _g4_sorted(mapping):
+    """jinja's dictsort: by key, case-insensitive, stable"""
+    return sorted(mapping.items(), key=lambda kv: kv[0].lower() if isinstance(kv[0], str) else kv[0])
+
+
+def _g4_str(value):
+    """a value as jinja prints it (`{{ x }}`)"""
+    if value is None:
+        return "None"
+    if isinstance(value, bool):
+        return "True" if value else "False"
+    return str(value)
+
+
+def _g4_upper(value, missing=False):
+    """jinja's `x | upper`: '' for an undefined key, the string of anything else upper-cased"""
+    return "" if missing else _g4_str(value).upper()
+
+
+def _g4_argument(argument, escape_keys=True):
+    """the template's format_argument"""
+    if argument is None:
+        return "null"
+    if isinstance(argument, str):
+        return GEMMA4_Q + argument + GEMMA4_Q
+    if isinstance(argument, bool):
+        return "true" if argument else "false"
+    if isinstance(argument, dict):
+        parts = []
+        for key, value in _g4_sorted(argument):
+            name = GEMMA4_Q + _g4_str(key) + GEMMA4_Q if escape_keys else _g4_str(key)
+            parts.append(name + ":" + _g4_argument(value, escape_keys))
+        return "{" + ",".join(parts) + "}"
+    if isinstance(argument, (list, tuple)):
+        return "[" + ",".join(_g4_argument(item, escape_keys) for item in argument) + "]"
+    return _g4_str(argument)
+
+
+def _g4_parameters(properties, filter_keys=False):
+    """the template's format_parameters"""
+    standard = ("description", "type", "properties", "required", "nullable")
+    out, first = [], False
+    for key, value in _g4_sorted(properties):
+        if filter_keys and key in standard:
+            continue
+        if first:
+            out.append(",")
+        first = True
+        value = value if isinstance(value, dict) else {}
+        add_comma = False
+
+        def comma():
+            nonlocal add_comma
+            if add_comma:
+                out.append(",")
+            add_comma = True
+        out.append(_g4_str(key) + ":{")
+        if value.get("description"):
+            out.append("description:" + GEMMA4_Q + _g4_str(value["description"]) + GEMMA4_Q)
+            add_comma = True
+        kind = _g4_upper(value.get("type"), "type" not in value)
+        if kind == "STRING":
+            if value.get("enum"):
+                comma()
+                out.append("enum:" + _g4_argument(value["enum"]))
+        elif kind == "ARRAY":
+            items = value.get("items")
+            if isinstance(items, dict) and items:
+                comma()
+                out.append("items:{")
+                item_first = False
+                for item_key, item_value in _g4_sorted(items):
+                    if item_value is None:
+                        continue
+                    if item_first:
+                        out.append(",")
+                    item_first = True
+                    if item_key == "properties":
+                        out.append("properties:{")
+                        if isinstance(item_value, dict):
+                            out.append(_g4_parameters(item_value))
+                        out.append("}")
+                    elif item_key == "required":
+                        out.append("required:[" + ",".join(GEMMA4_Q + _g4_str(r) + GEMMA4_Q for r in item_value) + "]")
+                    elif item_key == "type":
+                        if isinstance(item_value, str):
+                            out.append("type:" + _g4_argument(item_value.upper()))
+                        else:
+                            out.append("type:" + _g4_argument([_g4_str(t).upper() for t in item_value]))
+                    else:
+                        out.append(_g4_str(item_key) + ":" + _g4_argument(item_value))
+                out.append("}")
+        if value.get("nullable"):
+            comma()
+            out.append("nullable:true")
+        if kind == "OBJECT":
+            if "properties" in value and isinstance(value["properties"], dict):
+                comma()
+                out.append("properties:{" + _g4_parameters(value["properties"]) + "}")
+            else:
+                comma()
+                out.append("properties:{" + _g4_parameters(value, filter_keys=True) + "}")
+            if value.get("required"):
+                comma()
+                out.append("required:[" + ",".join(GEMMA4_Q + _g4_str(r) + GEMMA4_Q for r in value["required"]) + "]")
+        comma()
+        out.append("type:" + GEMMA4_Q + kind + GEMMA4_Q + "}")
+    return "".join(out)
+
+
+def _g4_declaration(tool):
+    """the template's format_function_declaration (its output then trimmed)"""
+    function = _tool_function(tool)
+    out = ["declaration:" + _g4_str(function.get("name", "")) + "{description:" + GEMMA4_Q
+           + (_g4_str(function["description"]) if "description" in function else "") + GEMMA4_Q]
+    params = function.get("parameters")
+    if params:
+        out.append(",parameters:{")
+        if params.get("properties"):
+            out.append("properties:{" + _g4_parameters(params["properties"]) + "},")
+        if params.get("required"):
+            out.append("required:[" + ",".join(GEMMA4_Q + _g4_str(r) + GEMMA4_Q for r in params["required"]) + "],")
+        if params.get("type"):
+            out.append("type:" + GEMMA4_Q + _g4_upper(params["type"]) + GEMMA4_Q + "}")
+    if "response" in function:
+        response = function["response"] or {}
+        out.append(",response:{")
+        if response.get("description"):
+            out.append("description:" + GEMMA4_Q + _g4_str(response["description"]) + GEMMA4_Q + ",")
+        if _g4_upper(response.get("type"), "type" not in response) == "OBJECT":
+            out.append("type:" + GEMMA4_Q + _g4_upper(response["type"]) + GEMMA4_Q + "}")
+    out.append("}")
+    return "".join(out).strip()
+
+
+def _g4_strip_thinking(text):
+    result = ""
+    for part in text.split(GEMMA4_CHANNEL_CLOSE):
+        result += part.split(GEMMA4_CHANNEL_OPEN)[0] if GEMMA4_CHANNEL_OPEN in part else part
+    return result.strip()
+
+
+def _g4_tool_response(name, response):
+    if isinstance(response, dict):
+        body = ",".join(_g4_str(k) + ":" + _g4_argument(v, escape_keys=False) for k, v in _g4_sorted(response))
+        return GEMMA4_RESPONSE_OPEN + "response:" + _g4_str(name) + "{" + body + "}" + GEMMA4_RESPONSE_CLOSE
+    return (GEMMA4_RESPONSE_OPEN + "response:" + _g4_str(name) + "{value:" + _g4_argument(response, escape_keys=False)
+            + "}" + GEMMA4_RESPONSE_CLOSE)
+
+
+def _g4_media(part):
+    kind = part.get("type")
+    if kind in ("image", "image_url"):
+        return "<|image|>"
+    if kind in ("audio", "input_audio"):
+        return "<|audio|>"
+    if kind == "video":
+        return "<|video|>"
+    return ""
+
+
+def render_chat_gemma4(messages, enable_thinking=False, reasoning_effort=None, tools=None,
+                       tool_choice=None, add_generation_prompt=True, preserve_thinking=False):
+    """Gemma 4's chat template (its chat_template.jinja), branch for branch. reasoning_effort
+    and tool_choice have no counterpart in it; pictures, audio and video become their
+    placeholders as the template writes them (this engine reads text only)."""
+    messages = list(messages or [])
+    out = ["<bos>"]
+    prev_type, prev_non_tool_role = None, None
+    loop = messages
+    first_system = bool(messages) and isinstance(messages[0], dict) and messages[0].get("role") in ("system", "developer")
+    if enable_thinking or tools or first_system:
+        out.append(GEMMA4_TURN_OPEN + "system\n")
+        if enable_thinking:
+            out.append(GEMMA4_THINK + "\n")
+            prev_type = "think"
+        if first_system:
+            content = messages[0].get("content")
+            if isinstance(content, str):
+                out.append(content.strip())
+            elif isinstance(content, (list, tuple)):
+                for item in content:
+                    out.append(_g4_str(item.get("text")).strip() + " ")
+            loop = messages[1:]
+        if tools:
+            for tool in tools:
+                out.append(GEMMA4_TOOL_OPEN + _g4_declaration(tool) + GEMMA4_TOOL_CLOSE)
+            prev_type = "tool"
+        out.append(GEMMA4_TURN_CLOSE + "\n")
+    last_user = -1
+    for i, message in enumerate(loop):
+        if message.get("role") == "user":
+            last_user = i
+    for index, message in enumerate(loop):
+        if message.get("role") == "tool":
+            continue
+        prev_type = None
+        role = "model" if message.get("role") == "assistant" else message.get("role")
+        if not (role == "model" and prev_non_tool_role == "assistant"):
+            out.append(GEMMA4_TURN_OPEN + _g4_str(role) + "\n")
+        thinking = message.get("reasoning") or message.get("reasoning_content")
+        gate = index > last_user or (preserve_thinking and message.get("tool_calls"))
+        if thinking and gate:
+            out.append(GEMMA4_THOUGHT_OPEN + _g4_str(thinking) + "\n" + GEMMA4_CHANNEL_CLOSE)
+        calls = message.get("tool_calls")
+        if calls:
+            for call in calls:
+                function = call["function"]
+                out.append(GEMMA4_CALL_OPEN + "call:" + _g4_str(function["name"]) + "{")
+                arguments = function.get("arguments")
+                if isinstance(arguments, str):
+                    # an OpenAI client sends them as a JSON string; as an object they render in the
+                    # notation the model wrote them in (the template's own advice), so the next turn
+                    # repeats its bytes and the engine keeps its state
+                    try:
+                        parsed = json.loads(arguments)
+                    except ValueError:
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        arguments = parsed
+                if isinstance(arguments, dict):
+                    out.append(",".join(_g4_str(k) + ":" + _g4_argument(v, escape_keys=False)
+                                        for k, v in _g4_sorted(arguments)))
+                elif isinstance(arguments, str):
+                    trimmed = arguments.strip()
+                    out.append(trimmed[1:-1] if trimmed[:1] == "{" and trimmed[-1:] == "}" else arguments)
+                out.append("}" + GEMMA4_CALL_CLOSE)
+            prev_type = "tool_call"
+        answered = False
+        if message.get("tool_responses"):
+            for response in message["tool_responses"]:
+                out.append(_g4_tool_response(response.get("name") or "unknown", response.get("response")))
+                answered, prev_type = True, "tool_response"
+        elif calls:
+            for follow in loop[index + 1:]:
+                if follow.get("role") != "tool":
+                    break
+                name = follow.get("name") or "unknown"
+                for call in calls:
+                    if call.get("id") == follow.get("tool_call_id"):
+                        name = call["function"]["name"]
+                body = follow.get("content")
+                if isinstance(body, str):
+                    out.append(_g4_tool_response(name, body))
+                elif isinstance(body, (list, tuple)):
+                    text = "".join(_g4_str(part.get("text") or "") for part in body if part.get("type") == "text")
+                    out.append(_g4_tool_response(name, text))
+                    out.extend(_g4_media(part) for part in body)
+                else:
+                    out.append(_g4_tool_response(name, body))
+                answered, prev_type = True, "tool_response"
+        content, captured = message.get("content"), ""
+        if isinstance(content, str):
+            captured = _g4_strip_thinking(content) if role == "model" else content.strip()
+        elif isinstance(content, (list, tuple)):
+            for item in content:
+                if item.get("type") == "text":
+                    text = _g4_str(item.get("text"))
+                    captured += _g4_strip_thinking(text) if role == "model" else text.strip()
+                else:
+                    captured += _g4_media(item)
+        out.append(captured)
+        has_content = len(captured.strip()) > 0
+        next_role = next((m.get("role") for m in loop[index + 1:] if m.get("role") != "tool"), None)
+        found = any(m.get("role") != "tool" for m in loop[index + 1:])
+        continues = role == "model" and next_role == "assistant" and (not calls or answered)
+        if prev_type == "tool_call" and not answered:
+            out.append(GEMMA4_RESPONSE_OPEN)
+        elif continues:
+            pass
+        elif not (answered and not has_content and not found):
+            out.append(GEMMA4_TURN_CLOSE + "\n")
+        prev_non_tool_role = message.get("role")
+    if add_generation_prompt:
+        if prev_type not in ("tool_response", "tool_call"):
+            out.append(GEMMA4_TURN_OPEN + "model\n")
+        elif prev_type == "tool_response" and enable_thinking:
+            out.append(GEMMA4_THOUGHT_OPEN)
+    return "".join(out)
+
+
+def gemma4_empty_thought(text, enable_thinking, add_generation_prompt=True):
+    """With reasoning off, the turn the model is about to write opens with an empty thought
+    channel, <|channel>thought\n<channel|>, after the template's cue. MedGemma 2 opens a channel of
+    its own before a tool call or after a tool's answer even with reasoning off, and on a CPU that
+    is minutes of reasoning before the first useful token: with the empty channel in front it
+    writes the call or the answer straight away (measured on MedGemma 2 E4B: the tool call in 20
+    tokens instead of 295, the read report's answer with no reasoning). The channel is the shape
+    the template gives a past turn's reasoning, and llama.cpp's gemma4 parser reads it as empty
+    reasoning. COLI_GEMMA4_EMPTY_THOUGHT=0 leaves the template's prompt as it is."""
+    if enable_thinking or add_generation_prompt is not True or os.environ.get("COLI_GEMMA4_EMPTY_THOUGHT", "1") == "0":
+        return text
+    if text.endswith(GEMMA4_TURN_OPEN + "model\n") or text.endswith(GEMMA4_RESPONSE_CLOSE):
+        return text + GEMMA4_THOUGHT_OPEN + GEMMA4_CHANNEL_CLOSE
+    return text
+
+
+class _G4Args:
+    """Gemma 4's argument notation (the template's format_argument with bare keys) read back:
+    strings between <|"|> markers, numbers, true/false/null, {key:value,...}, [value,...]."""
+
+    def __init__(self, text):
+        self.text, self.at = text, 0
+
+    def fail(self):
+        raise ValueError(f"gemma4 tool arguments: unreadable at {self.at}")
+
+    def space(self):
+        while self.at < len(self.text) and self.text[self.at] in " \t\r\n":
+            self.at += 1
+
+    def value(self):
+        self.space()
+        t = self.text
+        if t.startswith(GEMMA4_Q, self.at):
+            end = t.find(GEMMA4_Q, self.at + len(GEMMA4_Q))
+            if end < 0:
+                self.fail()
+            out = t[self.at + len(GEMMA4_Q):end]
+            self.at = end + len(GEMMA4_Q)
+            return out
+        if t.startswith("{", self.at):
+            self.at += 1
+            return self.members("}")
+        if t.startswith("[", self.at):
+            self.at += 1
+            items = []
+            self.space()
+            if t.startswith("]", self.at):
+                self.at += 1
+                return items
+            while True:
+                items.append(self.value())
+                self.space()
+                if t.startswith(",", self.at):
+                    self.at += 1
+                elif t.startswith("]", self.at):
+                    self.at += 1
+                    return items
+                else:
+                    self.fail()
+        end = self.at
+        while end < len(t) and t[end] not in ",}]":
+            end += 1
+        word = t[self.at:end].strip()
+        self.at = end
+        if word == "true":
+            return True
+        if word == "false":
+            return False
+        if word == "null":
+            return None
+        try:
+            return int(word)
+        except ValueError:
+            pass
+        try:
+            return float(word)
+        except ValueError:
+            return word   # a bare word the model left unquoted: its text
+
+    def members(self, close):
+        out = {}
+        t = self.text
+        self.space()
+        if t.startswith(close, self.at):
+            self.at += 1
+            return out
+        while True:
+            self.space()
+            if t.startswith(GEMMA4_Q, self.at):
+                key = self.value()
+            else:
+                end = t.find(":", self.at)
+                if end < 0:
+                    self.fail()
+                key = t[self.at:end].strip()
+                self.at = end
+            self.space()
+            if not t.startswith(":", self.at):
+                self.fail()
+            self.at += 1
+            out[key] = self.value()
+            self.space()
+            if t.startswith(",", self.at):
+                self.at += 1
+            elif t.startswith(close, self.at):
+                self.at += 1
+                return out
+            else:
+                self.fail()
+
+
+def parse_gemma4_tool_calls(reply, tools=None):
+    """Gemma 4's `<|tool_call>call:name{key:value,...}<tool_call|>` blocks into OpenAI `tool_calls`:
+    `(content, calls)`. An unreadable block, an undeclared name or an unclosed block leaves the
+    reply as text and no call. Reasoning (<|channel>...<channel|>) is the stream split's."""
+    reply = reply or ""
+    if reply.find(GEMMA4_CALL_OPEN) < 0:
+        return reply.strip(), []
+    declared = {_tool_function(t).get("name") for t in (tools or [])}
+    calls, cursor, content = [], 0, []
+    while True:
+        start = reply.find(GEMMA4_CALL_OPEN, cursor)
+        if start < 0:
+            content.append(reply[cursor:])
+            break
+        end = reply.find(GEMMA4_CALL_CLOSE, start)
+        if end < 0:
+            return reply.strip(), []
+        content.append(reply[cursor:start])
+        body = reply[start + len(GEMMA4_CALL_OPEN):end].strip()
+        if not body.startswith("call:") or "{" not in body or not body.endswith("}"):
+            return reply.strip(), []
+        brace = body.index("{")
+        name = body[len("call:"):brace].strip()
+        if not name or (tools and name not in declared):
+            return reply.strip(), []
+        try:
+            reader = _G4Args(body[brace + 1:])
+            arguments = reader.members("}")
+            reader.space()
+            if reader.at != len(reader.text):
+                raise ValueError("trailing text")
+            text = json.dumps(arguments, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        except ValueError:
+            return reply.strip(), []
+        calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+                      "function": {"name": name, "arguments": text}})
+        cursor = end + len(GEMMA4_CALL_CLOSE)
+    return "".join(content).strip(), calls
+
+
 def render_chat_hy4_flash(messages, tools=None, reasoning_effort=None, enable_thinking=None,
                           tool_choice=None, add_generation_prompt=True,
                           preserved_thinking=None, raw_last_assistant=False,
@@ -6254,6 +6711,52 @@ class Hy4FlashStreamSplit:
     close = finish
 
 
+class Gemma4StreamSplit(Hy4FlashStreamSplit):
+    """Gemma 4's reasoning, <|channel>thought\n...<channel|>, split into reasoning_content and the
+    answer without leaking a partial marker across chunks. The model may open a tool call before it
+    closes the channel (llama.cpp's gemma4 parser reads it so too): <|tool_call> ends the reasoning
+    as well, and stays in the answer for the tool-call parser."""
+    OPEN, CLOSE = GEMMA4_THOUGHT_OPEN, GEMMA4_CHANNEL_CLOSE
+    MARKERS = (GEMMA4_THOUGHT_OPEN, GEMMA4_CHANNEL_CLOSE, GEMMA4_CALL_OPEN)
+
+    def feed(self, chunk):
+        self.buf += chunk
+        while True:
+            hits = [(offset, marker) for marker in self.MARKERS
+                    if (offset := self.buf.find(marker)) >= 0]
+            if hits:
+                offset, marker = min(hits, key=lambda hit: hit[0])
+                self._emit(self.buf[:offset])
+                if marker == GEMMA4_CALL_OPEN:   # the answer's, whichever state it ends
+                    if self.thinking:
+                        self.thinking = False
+                        if self.on_thinking_end:
+                            self.on_thinking_end()
+                    self._emit(marker)
+                    self.buf = self.buf[offset + len(marker):]
+                    continue
+                self.buf = self.buf[offset + len(marker):]
+                if self.track_spans:
+                    self.consumed += len(marker)
+                if marker == self.CLOSE and self.thinking:
+                    self.thinking = False
+                    if self.on_thinking_end:
+                        self.on_thinking_end()
+                elif marker == self.OPEN and not self.thinking:
+                    self.thinking = True
+                continue
+            hold = 0
+            max_len = max(len(m) for m in self.MARKERS)
+            for size in range(1, min(len(self.buf), max_len - 1) + 1):
+                if any(marker.startswith(self.buf[-size:]) for marker in self.MARKERS):
+                    hold = size
+            flush = len(self.buf) - hold
+            if flush:
+                self._emit(self.buf[:flush])
+                self.buf = self.buf[flush:]
+            return
+
+
 class ErgoStreamSplit(Hy4FlashStreamSplit):
     """Ergo's reasoning block, <ctrl1>...<ctrl2>, split into reasoning_content and the answer
     without leaking a partial marker across chunks."""
@@ -6595,6 +7098,10 @@ def render_chat_for_arch(messages, enable_thinking=False, reasoning_effort=None,
     if ARCH == "ergo":
         return render_chat_ergo(messages, enable_thinking, reasoning_effort, tools,
                                 tool_choice, add_generation_prompt)
+    if ARCH == "gemma4":
+        text = render_chat_gemma4(messages, enable_thinking, reasoning_effort, tools,
+                                  tool_choice, add_generation_prompt, preserve_thinking)
+        return gemma4_empty_thought(text, enable_thinking, add_generation_prompt)
     if ARCH == "hy4_flash":
         return render_chat_hy4_flash(messages, tools=tools, reasoning_effort=reasoning_effort,
                                      enable_thinking=enable_thinking, tool_choice=tool_choice,
@@ -6643,6 +7150,8 @@ def starts_in_reasoning(enable_thinking, add_generation_prompt=True):
     if chat_flavor() in ("flint", "muse"):   # a turn starts as text, and <think> opens reasoning
         return False
     if chat_flavor() == "mistral_large4":   # its answer opens [THINK] itself (read as <think>)
+        return False
+    if ARCH == "gemma4":   # the model opens <|channel>thought itself
         return False
     return (enable_thinking or ARCH == "glm53" or chat_flavor() == "glm53_full") and add_generation_prompt
 
@@ -6742,7 +7251,8 @@ def _thinking_stream_split(on_thinking, on_text, on_thinking_end=None,
                            initial_thinking=True, track_spans=False):
     """Return the active family's reasoning stream splitter."""
     cls = (Hy4FlashStreamSplit if ARCH == "hy4_flash" else
-           ErgoStreamSplit if ARCH == "ergo" else ThinkingStreamSplit)
+           ErgoStreamSplit if ARCH == "ergo" else
+           Gemma4StreamSplit if ARCH == "gemma4" else ThinkingStreamSplit)
     return cls(on_thinking, on_text, on_thinking_end=on_thinking_end,
                initial_thinking=initial_thinking, track_spans=track_spans)
 
@@ -7103,6 +7613,8 @@ def stop_policy(body, chat):
         return DEFAULT_HY4_FLASH_CHAT_STOP_SEQUENCES, ignore_leading
     if chat and ARCH == "ergo" and not sequences:
         return DEFAULT_ERGO_CHAT_STOP_SEQUENCES, ignore_leading
+    if chat and ARCH == "gemma4" and not sequences:
+        return DEFAULT_GEMMA4_CHAT_STOP_SEQUENCES, ignore_leading
     return sequences, ignore_leading
 
 

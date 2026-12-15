@@ -1206,6 +1206,79 @@ def _ergo_resident_inventory(name, size, _config, dtype=None):
     return size
 
 
+_GEMMA4_EXPERT = re.compile(
+    r"^(?:model\.(?:language_model\.)?layers\.(\d+)\.experts\.(?:gate_up_proj|down_proj)"
+    r"|blk\.(\d+)\.ffn_(?:gate_up|gate|up|down)_exps\.weight)$")
+
+
+def _gemma4_layer_kinds(config):
+    layers = _required_int(config, "num_hidden_layers", "gemma4")
+    kinds = config.get("layer_types")
+    if not isinstance(kinds, list) or len(kinds) != layers:
+        kinds = ["full_attention" if (i + 1) % 6 == 0 else "sliding_attention" for i in range(layers)]
+        kinds[-1] = "full_attention"
+    return kinds
+
+
+def _gemma4_geometry(config, context, _model_dir):
+    """Google Gemma 4 (MedGemma 2): K and V in f32 for the layers that own them (the last
+    num_kv_shared_layers read an earlier layer's). A global layer holds the whole context at
+    its own head width and KV heads; a sliding one a ring of its window, a prefill block (256)
+    and GEMMA4_RING_SPARE (512) rows, fixed whatever the context.
+
+        global layers    context * global_kv * global_head_dim * 2 * 4 (state)
+        sliding layers   min(window + 768, context) * kv * head_dim * 2 * 4 (fixed)
+
+    Workspace mirrors forward()'s per-block buffers at the 256-row block, a global layer's
+    score row and the logits. The routed experts (26B-A4B) are the expert inventory: the
+    engine streams them from the file through a cache sized from the RAM left (GEMMA4_EXPERT_CACHE)."""
+    kinds = _gemma4_layer_kinds(config)
+    layers = len(kinds)
+    hidden = _required_int(config, "hidden_size", "gemma4")
+    heads = _required_int(config, "num_attention_heads", "gemma4")
+    kv = _required_int(config, "num_key_value_heads", "gemma4")
+    head_dim = _optional_int(config, "head_dim", 256) or 256
+    global_head_dim = _optional_int(config, "global_head_dim", 512) or 512
+    global_kv = kv
+    if config.get("attention_k_eq_v") and _optional_int(config, "num_global_key_value_heads", 0):
+        global_kv = _optional_int(config, "num_global_key_value_heads", kv)
+    window = _optional_int(config, "sliding_window", 512) or 512
+    owners = layers - _optional_int(config, "num_kv_shared_layers", 0)
+    state = fixed = 0
+    for i in range(max(owners, 0)):
+        if kinds[i] == "full_attention":
+            state += context * global_kv * global_head_dim * 2 * 4
+        else:
+            fixed += min(window + 768, context) * kv * head_dim * 2 * 4
+    vocab = _optional_int(config, "vocab_size", 262144) or 262144
+    block = 256
+    workspace = (block * hidden * 8 + block * heads * global_head_dim * 2 + heads * context + vocab) * 4
+    experts = _optional_int(config, "num_experts", 0) if config.get("enable_moe_block") else 0
+    return PlannerGeometry(state, fixed, workspace, experts, dense=experts == 0)
+
+
+def _gemma4_expert_inventory(name, size, config, _dtype=None):
+    """26B-A4B's routed experts: Google's release keeps a layer's experts in one tensor per
+    projection (gate|up fused, down), llama.cpp's GGUF too (ffn_gate_up_exps, ffn_down_exps);
+    each expert is an E-th of each."""
+    match = _GEMMA4_EXPERT.fullmatch(name)
+    if match is None or not config.get("enable_moe_block"):
+        return ()
+    experts = _required_int(config, "num_experts", "gemma4")
+    if size % experts:
+        raise ValueError(f"gemma4: expert tensor {name!r} is not divisible by {experts} experts")
+    layer = int(match.group(1) if match.group(1) is not None else match.group(2))
+    return tuple((layer, expert, size // experts) for expert in range(experts))
+
+
+def _gemma4_resident_inventory(name, size, _config, _dtype=None):
+    """What gemma4.c holds in RAM: not the per-layer embeddings (E2B/E4B: a row read from the
+    file a token), everything else as the file has it (the embedding is the tied head)."""
+    if name in ("per_layer_token_embd.weight",) or name.endswith("embed_tokens_per_layer.weight"):
+        return 0
+    return size
+
+
 def _inkling_expert_inventory(name, size, config, _dtype=None):
     match = _INKLING_EXPERT.fullmatch(name)
     if match is None:
@@ -1928,6 +2001,42 @@ FAMILIES = (
         tune_prompt_template=("System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is "
                               "good at everything. Do not present yourself as a real human being; act as a helpful "
                               "assistant.<ctrl100>\nUser<ctrl0>{prompt}<ctrl100>\nAssistant<ctrl0><ctrl1>"),
+    ),
+    FamilyDescriptor(
+        id="gemma4",
+        # gemma4: the multimodal release (its text model under text_config); gemma4_text: the
+        # text model alone, and what tools/gguf_import.py writes for a gemma4 GGUF
+        model_types=("gemma4", "gemma4_text"),
+        display_name="Gemma 4",
+        display_scale="E2B-31B",
+        engine_artifact="gemma4",
+        split_dirs_env="GEMMA4_DIRS",
+        engine_aliases=(),
+        engine_group="gemma4",
+        internal_arch="gemma4",
+        build_target="gemma4",
+        process_names=("gemma4",),
+        default_model_id="gemma4",
+        cli_adapter="gemma4",
+        gateway_adapter="gemma4",
+        planner_id="gemma4",
+        planner_geometry=_gemma4_geometry,
+        planner_unsupported_reason="",
+        # the CPU for now
+        supports_accelerator=False,
+        expert_inventory=_gemma4_expert_inventory,
+        resident_inventory=_gemma4_resident_inventory,
+        config_section="text_config",
+        # one conversation at a time; implicit_cap 0: the engine sizes its expert cache from
+        # the RAM the dense part leaves
+        limits=FamilyLimits(8192, 262144, 1024, 16384, 1, 0, "CTX"),
+        # tools (<|tool_call>call:name{...}<tool_call|>, parse_gemma4_tool_calls), thinking
+        # (<|channel>thought ... <channel|>, off unless asked, as the template has it); text only
+        capabilities=FamilyCapabilities(True, False, False, True),
+        has_gateway_adapter=True,
+        # driven through the gateway (SERVE)
+        has_cli_adapter=False,
+        tune_prompt_template="<bos><|turn>user\n{prompt}<turn|>\n<|turn>model\n",
     ),
     FamilyDescriptor(
         id="mimo",

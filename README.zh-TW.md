@@ -225,6 +225,7 @@ Starting colibri
 | **DeepSeek V4.1 Flash**（552B）：視覺與工具，不需轉換，但需要一次性的準備步驟 | 510 GB | 約 18 GB 加上專家快取（每層 8 個時峰值 24.8 GB） | Vulkan | 0.21-0.24 tok/s（16 執行緒的 CPU 伺服器，容納 68% 的專家） |
 | **Hy4-Flash** | 220B-A12B | LatentMoE + Gated-MLA/DSA + SWA + iHC + Engram (hy4_flash, int4g64 / GGUF) |
 | **Ergo** | 1.1T-A55B | GQA, sliding window + global NoPE layers, relu² MoE with per-expert norms (ergo, the MXFP4 release as it is / GGUF, CPU and CUDA) |
+| **Gemma 4** | E2B-31B | sliding window + global layers with wider heads, per-layer embeddings and shared KV (E2B/E4B), MoE with the experts read from the file (26B-A4B); MedGemma 2 is one (gemma4, Google's release / GGUF, CPU) |
 
 <a id="from-a-gguf"></a>
 

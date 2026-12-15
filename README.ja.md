@@ -179,6 +179,7 @@ Mixture-of-Experts モデルは、ディスク上では巨大でも、1 トー�
 | **DeepSeek V4.1 Flash**（552B）：ビジョンとツール、変換は不要だが一度だけ準備が必要 | 510 GB | 約 18 GB とエキスパートキャッシュ（レイヤーあたり 8 個でピーク 24.8 GB） | Vulkan | 0.21-0.24 tok/s（エキスパートの 68% を保持する 16 スレッドの CPU サーバー） |
 | **Hy4-Flash** | 220B-A12B | LatentMoE + Gated-MLA/DSA + SWA + iHC + Engram (hy4_flash, int4g64 / GGUF) |
 | **Ergo** | 1.1T-A55B | GQA, sliding window + global NoPE layers, relu² MoE with per-expert norms (ergo, the MXFP4 release as it is / GGUF, CPU and CUDA) |
+| **Gemma 4** | E2B-31B | sliding window + global layers with wider heads, per-layer embeddings and shared KV (E2B/E4B), MoE with the experts read from the file (26B-A4B); MedGemma 2 is one (gemma4, Google's release / GGUF, CPU) |
 
 <a id="from-a-gguf"></a>
 
