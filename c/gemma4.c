@@ -458,7 +458,7 @@ typedef struct {
     /* MoE */
     float *router, *rscale, *pes; /* [E, H], [H], [E] */
     float *ln_pre_ffn2, *ln_post_ffn1, *ln_post_ffn2;
-    DW *egu, *edown;              /* [E]: gate|up [2I, H], down [H, I] */
+    DW *eg, *eu, *ed;             /* [E]: gate [I, H], up [I, H], down [H, I] */
     /* PLE */
     DW ple_gate, ple_proj;        /* [P, H], [H, P] */
     float *ln_ple;
@@ -615,17 +615,39 @@ static void model_load(Model *m, const char *dir) {
             l->ln_pre_ffn2 = load_vec(&m->S, LNAME("pre_feedforward_layernorm_2.weight"), H);
             l->ln_post_ffn1 = load_vec(&m->S, LNAME("post_feedforward_layernorm_1.weight"), H);
             l->ln_post_ffn2 = load_vec(&m->S, LNAME("post_feedforward_layernorm_2.weight"), H);
-            l->egu = xcalloc((size_t)E, sizeof(DW), "experts");
-            l->edown = xcalloc((size_t)E, sizeof(DW), "experts");
+            l->eg = xcalloc((size_t)E, sizeof(DW), "experts");
+            l->eu = xcalloc((size_t)E, sizeof(DW), "experts");
+            l->ed = xcalloc((size_t)E, sizeof(DW), "experts");
             char gu[512], dn[512];
             snprintf(gu, sizeof(gu), "%s", LNAME("experts.gate_up_proj"));
             snprintf(dn, sizeof(dn), "%s", LNAME("experts.down_proj"));
-            int64_t sgu[3] = {E, 2 * I, H}, sdn[3] = {E, H, I};
-            need_shape(&m->S, gu, 3, sgu);
-            need_shape(&m->S, dn, 3, sdn);
-            for (int e = 0; e < E; e++) {
-                dw_load_at(&l->egu[e], &m->S, gu, (int64_t)e * 2 * I * H, 2 * I, H);
-                dw_load_at(&l->edown[e], &m->S, dn, (int64_t)e * H * I, H, I);
+            if (st_find(&m->S, gu)) {   /* the release's: every expert in one tensor, gate then up */
+                int64_t sgu[3] = {E, 2 * I, H}, sdn[3] = {E, H, I};
+                need_shape(&m->S, gu, 3, sgu);
+                need_shape(&m->S, dn, 3, sdn);
+                for (int e = 0; e < E; e++) {
+                    dw_load_at(&l->eg[e], &m->S, gu, (int64_t)e * 2 * I * H, I, H);
+                    dw_load_at(&l->eu[e], &m->S, gu, (int64_t)e * 2 * I * H + (int64_t)I * H, I, H);
+                    dw_load_at(&l->ed[e], &m->S, dn, (int64_t)e * H * I, H, I);
+                }
+            } else {   /* a GGUF's, one entry an expert (st_gguf.h): gate|up fused, or apart */
+                for (int e = 0; e < E; e++) {
+                    char a[512], b[512];
+                    snprintf(a, sizeof(a), "%slayers.%d.experts.%d.gate_up_proj", c->prefix, li, e);
+                    if (st_find(&m->S, a)) {
+                        int64_t sh[2] = {2 * I, H};
+                        need_shape(&m->S, a, 2, sh);
+                        dw_load_at(&l->eg[e], &m->S, a, 0, I, H);
+                        dw_load_at(&l->eu[e], &m->S, a, (int64_t)I * H, I, H);
+                    } else {
+                        snprintf(a, sizeof(a), "%slayers.%d.experts.%d.gate_proj", c->prefix, li, e);
+                        snprintf(b, sizeof(b), "%slayers.%d.experts.%d.up_proj", c->prefix, li, e);
+                        dw_load(&l->eg[e], &m->S, a, I, H);
+                        dw_load(&l->eu[e], &m->S, b, I, H);
+                    }
+                    snprintf(a, sizeof(a), "%slayers.%d.experts.%d.down_proj", c->prefix, li, e);
+                    dw_load(&l->ed[e], &m->S, a, H, I);
+                }
             }
         }
         if (P) {
@@ -768,19 +790,21 @@ static void moe(Model *m, int li, const float *resid, const float *x2, int n, fl
         free(xr); free(pr);
     }
     memset(out, 0, (size_t)n * H * sizeof(float));
-    float *gu = xmalloc((size_t)2 * I * sizeof(float), "expert gate|up");
+    float *g = xmalloc((size_t)I * sizeof(float), "expert gate");
+    float *u = xmalloc((size_t)I * sizeof(float), "expert up");
     float *y = xmalloc((size_t)H * sizeof(float), "expert out");
     for (int t = 0; t < n; t++)
         for (int k = 0; k < K; k++) {
             const int e = sel[(size_t)t * K + k];
-            dw_matmul(gu, x2 + (size_t)t * H, 1, &l->egu[e]);
-            for (int i = 0; i < I; i++) gu[i] = gelu_tanh(gu[i]) * gu[I + i];
-            dw_matmul(y, gu, 1, &l->edown[e]);
+            dw_matmul(g, x2 + (size_t)t * H, 1, &l->eg[e]);
+            dw_matmul(u, x2 + (size_t)t * H, 1, &l->eu[e]);
+            for (int i = 0; i < I; i++) g[i] = gelu_tanh(g[i]) * u[i];
+            dw_matmul(y, g, 1, &l->ed[e]);
             float *o = out + (size_t)t * H;
             const float w = wt[(size_t)t * K + k];
             for (int i = 0; i < H; i++) o[i] += y[i] * w;
         }
-    free(gu); free(y); free(sel); free(wt);
+    free(g); free(u); free(y); free(sel); free(wt);
 }
 
 /* The per-layer inputs of n tokens: [n, L, P] */

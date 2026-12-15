@@ -883,6 +883,89 @@ def ergo_config(meta, tensors, overrides=None):
     return cfg, layers
 
 
+def gemma4_config(meta, tensors, overrides=None):
+    """Google Gemma 4 (MedGemma 2 is one) as the gemma4 engine's config.json, Gemma4TextConfig's
+    fields from llama.cpp's GGUF (conversion/gemma.py Gemma4Model): the layer kinds from the
+    sliding-window pattern, a global layer's head width (key_length) and KV heads (head_count_kv by
+    layer), the sliding layers' (key_length_swa), the global layers' proportional RoPE from
+    rope_freqs (1 for a rotated pair, 1e30 for an unrotated one), the KV sharing, the per-layer
+    embeddings, the double-wide MLP (feed_forward_length by layer), the experts; keys reused as
+    values where a global layer has no attn_v."""
+    p = "gemma4."
+    need = lambda k: meta[p + k] if (p + k) in meta else sys.exit(f"GGUF metadata lacks {p + k}")
+    layers = int(need("block_count"))
+    sliding = [bool(x) for x in need("attention.sliding_window_pattern")][:layers]
+    if len(sliding) != layers:
+        sys.exit("gemma4: the sliding-window pattern does not list every layer")
+    per_layer = lambda v: [int(x) for x in v] if isinstance(v, (list, tuple)) else [int(v)] * layers
+    kv = per_layer(need("attention.head_count_kv"))
+    ffn = per_layer(need("feed_forward_length"))
+    if len(kv) != layers or len(ffn) != layers:
+        sys.exit("gemma4: head_count_kv / feed_forward_length do not list every layer")
+    emb = tensors.get("token_embd.weight") or sys.exit("GGUF has no token_embd.weight")
+    hd_full, hd_swa = int(need("attention.key_length")), int(need("attention.key_length_swa"))
+    shared = int(meta.get(p + "attention.shared_kv_layers", 0))
+    swa_kv = [kv[i] for i in range(layers) if sliding[i]]
+    full_kv = [kv[i] for i in range(layers) if not sliding[i]]
+    if len(set(swa_kv)) > 1 or len(set(full_kv)) > 1:
+        sys.exit("gemma4: KV heads differ between layers of one kind")
+    # keys as values: a global layer that owns its K/V (not a shared one) without attn_v
+    owners = [i for i in range(layers - shared) if not sliding[i]]
+    k_eq_v = bool(owners) and all(f"blk.{i}.attn_v.weight" not in tensors for i in owners)
+    # the proportional RoPE of the global layers: rope_freqs' 1s are the rotated pairs
+    partial = 0.25
+    rf = tensors.get("rope_freqs.weight")
+    readers = (overrides or {}).get("readers")
+    if rf is not None and readers is not None:
+        if rf["ggml_type"] != 0:
+            sys.exit("gemma4: rope_freqs is not F32")
+        vals = struct.unpack(f"<{rf['numel']}f", readers[rf["part"]].read_tensor(rf))
+        rotated = sum(1 for v in vals if v == 1.0)
+        if any(v not in (1.0,) and v < 1e29 for v in vals) or vals[:rotated] != (1.0,) * rotated:
+            sys.exit("gemma4: rope_freqs is not 1s then 1e30s")
+        partial = 2.0 * rotated / hd_full
+    base_ffn = min(ffn)
+    double_wide = any(f == 2 * base_ffn for f in ffn) and shared > 0
+    cfg = {
+        "architectures": ["Gemma4ForCausalLM"], "model_type": "gemma4_text",
+        "vocab_size": int(emb["dims"][1]), "hidden_size": int(need("embedding_length")),
+        "intermediate_size": base_ffn, "num_hidden_layers": layers,
+        "num_attention_heads": int(need("attention.head_count")),
+        "num_key_value_heads": swa_kv[0] if swa_kv else kv[0], "head_dim": hd_swa,
+        "global_head_dim": hd_full,
+        "sliding_window": int(need("attention.sliding_window")),
+        "layer_types": ["sliding_attention" if sliding[i] else "full_attention" for i in range(layers)],
+        "rms_norm_eps": float(need("attention.layer_norm_rms_epsilon")),
+        "hidden_activation": "gelu_pytorch_tanh",
+        "rope_parameters": {
+            "sliding_attention": {"rope_type": "default", "rope_theta": float(meta.get(p + "rope.freq_base_swa", 10000.0))},
+            "full_attention": {"rope_type": "proportional", "partial_rotary_factor": partial,
+                               "rope_theta": float(meta.get(p + "rope.freq_base", 1000000.0))}},
+        "num_kv_shared_layers": shared, "use_double_wide_mlp": double_wide,
+        "attention_k_eq_v": k_eq_v,
+        "max_position_embeddings": int(meta.get(p + "context_length", 131072)),
+        "tie_word_embeddings": "output.weight" not in tensors,
+        "bos_token_id": meta.get("tokenizer.ggml.bos_token_id"), "eos_token_id": meta.get("tokenizer.ggml.eos_token_id"),
+    }
+    if k_eq_v and full_kv:
+        cfg["num_global_key_value_heads"] = full_kv[0]
+    elif full_kv and swa_kv and full_kv[0] != swa_kv[0]:
+        sys.exit("gemma4: the global layers' own KV heads without attention_k_eq_v")
+    if (cap := meta.get(p + "final_logit_softcapping")) is not None:
+        cfg["final_logit_softcapping"] = float(cap)
+    ple = tensors.get("per_layer_token_embd.weight")
+    if ple is not None:
+        cfg["hidden_size_per_layer_input"] = int(need("embedding_length_per_layer_input"))
+        cfg["vocab_size_per_layer_input"] = int(ple["dims"][1])
+    else:
+        cfg["hidden_size_per_layer_input"] = 0
+    if "blk.0.ffn_gate_inp.weight" in tensors:
+        cfg.update({"enable_moe_block": True, "num_experts": int(need("expert_count")),
+                    "top_k_experts": int(need("expert_used_count")),
+                    "moe_intermediate_size": int(need("expert_feed_forward_length"))})
+    return cfg, layers
+
+
 def mimo2_config(meta, tensors, overrides=None):
     """MiMo-V2 (llama.cpp's mimo2) as the mimo engine's config.json, the shape of Xiaomi's
     (MiMoV2FlashForCausalLM): the layer kinds from the sliding-window pattern, the MoE layers
@@ -1425,8 +1508,8 @@ def hy_v4_flash_engram(meta, cfg):
     }
 
 
-COPY_UNREAD = {"ergo", "qwen4exp", "qwen4moe"}   # their engine does not read the colibri container (copy mode)
-ARCHES = {"qwen35moe": qwen35moe_config, "qwen35": qwen35_config, "qwen3moe": qwen3moe_config, "qwen3": qwen3_config, "flint": flint_config, "muse-spark": muse_config, "lfm3": lfm3_config, "deepseek4": deepseek4_config, "inkling": inkling_config, "inkling2": inkling2_config, "inkling2_loop": inkling2_loop_config, "glm5-next": glm5next_config, "glm-dsa": glmdsa_config, "mistral-large4": mistral_large4_config, "mimo2": mimo2_config, "ergo": ergo_config, "deepseek41": deepseek41_config, "hy_v4_flash": hy_v4_flash_config, "kimi-k3": kimik3_config, "olmoe": olmoe_config, "qwen4exp": qwen4exp_config, "qwen4moe": qwen4exp_config}
+COPY_UNREAD = {"ergo", "gemma4", "qwen4exp", "qwen4moe"}   # their engine does not read the colibri container (copy mode)
+ARCHES = {"qwen35moe": qwen35moe_config, "qwen35": qwen35_config, "qwen3moe": qwen3moe_config, "qwen3": qwen3_config, "flint": flint_config, "muse-spark": muse_config, "lfm3": lfm3_config, "deepseek4": deepseek4_config, "inkling": inkling_config, "inkling2": inkling2_config, "inkling2_loop": inkling2_loop_config, "glm5-next": glm5next_config, "glm-dsa": glmdsa_config, "mistral-large4": mistral_large4_config, "mimo2": mimo2_config, "ergo": ergo_config, "gemma4": gemma4_config, "deepseek41": deepseek41_config, "hy_v4_flash": hy_v4_flash_config, "kimi-k3": kimik3_config, "olmoe": olmoe_config, "qwen4exp": qwen4exp_config, "qwen4moe": qwen4exp_config}
 
 # unsloth ships Qwen3.8-Flash-Next's MTP head apart, in an MTP/ folder of the repository:
 # shared-* borrow token_embd and output from the model (the engine always does), the
@@ -1807,6 +1890,8 @@ def spm_tokenizer_files(meta):
             eos.append(int(i))
     if "<eos>" in vocab and vocab["<eos>"] not in eos:   # Ergo's generation_config ends on <eos> and <ctrl100>
         eos.append(vocab["<eos>"])
+    if meta.get("tokenizer.ggml.model") == "gemma4" and "<turn|>" in vocab and vocab["<turn|>"] not in eos:
+        eos.append(vocab["<turn|>"])   # Gemma 4's chat ends a turn on <turn|>
     gen = {"eos_token_id": eos, "bos_token_id": ids["bos"], "pad_token_id": ids["padding"]}
     return tok, tcfg, gen
 

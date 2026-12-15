@@ -1928,8 +1928,8 @@ gemma4$(EXE): gemma4.c .build-config
 # and moe (26B-A4B's).
 .PHONY: gemma4-tiny-generate gemma4-tiny-check
 gemma4-tiny-generate:
-	$(PYTHON) tools/make_gemma4_tiny.py --variant e --output ./gemma4_tiny_e --force
-	$(PYTHON) tools/make_gemma4_tiny.py --variant moe --output ./gemma4_tiny_moe --force
+	$(PYTHON) tools/make_gemma4_tiny.py --variant e --output ./gemma4_tiny_e --force --gguf
+	$(PYTHON) tools/make_gemma4_tiny.py --variant moe --output ./gemma4_tiny_moe --force --gguf
 gemma4-tiny-check: gemma4-tiny-generate gemma4$(EXE)
 	$(PYTHON) tests/gemma4_tiny_harness.py --binary ./gemma4$(EXE) --variant e --fixture ./gemma4_tiny_e
 	$(PYTHON) tests/gemma4_tiny_harness.py --binary ./gemma4$(EXE) --variant moe --fixture ./gemma4_tiny_moe

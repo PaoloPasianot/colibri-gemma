@@ -452,6 +452,43 @@ static const st_gg_name st_gg_ergo_layer[] = {
     {"ffn_shexp_norm.weight", "feed_forward.shared_expert_output_norm.scale"},
     {NULL, NULL}};
 
+/* Google Gemma 4 (gemma4; MedGemma 2 is one): conversion/gemma.py Gemma4Model, under the names of
+ * Gemma4ForCausalLM's checkpoint, which gemma4.c reads (its norms as they are: Gemma 4's RMSNorm
+ * multiplies by the weight, no 1 + w shift in the converter). The router's scale vector is the
+ * gate's ".scale", the scale per expert the down projection's ".scale"; the routed experts per
+ * expert, gate and up fused [2I, H] as the release has them (or apart, as other converters write
+ * them). rope_freqs (the global layers' proportional RoPE as 1 and 1e30) is read by the importer
+ * into the config, not by the engine. */
+static const st_gg_name st_gg_gemma4_glob[] = {
+    {"token_embd.weight", "model.embed_tokens.weight"}, {"output_norm.weight", "model.norm.weight"},
+    {"output.weight", "lm_head.weight"},
+    {"per_layer_token_embd.weight", "model.embed_tokens_per_layer.weight"},
+    {"per_layer_model_proj.weight", "model.per_layer_model_projection.weight"},
+    {"per_layer_proj_norm.weight", "model.per_layer_projection_norm.weight"},
+    {NULL, NULL}};
+static const st_gg_name st_gg_gemma4_layer[] = {
+    {"attn_norm.weight", "input_layernorm.weight"},
+    {"post_attention_norm.weight", "post_attention_layernorm.weight"},
+    {"ffn_norm.weight", "pre_feedforward_layernorm.weight"},
+    {"post_ffw_norm.weight", "post_feedforward_layernorm.weight"},
+    {"pre_ffw_norm_2.weight", "pre_feedforward_layernorm_2.weight"},
+    {"post_ffw_norm_1.weight", "post_feedforward_layernorm_1.weight"},
+    {"post_ffw_norm_2.weight", "post_feedforward_layernorm_2.weight"},
+    {"attn_q.weight", "self_attn.q_proj.weight"}, {"attn_k.weight", "self_attn.k_proj.weight"},
+    {"attn_v.weight", "self_attn.v_proj.weight"}, {"attn_output.weight", "self_attn.o_proj.weight"},
+    {"attn_q_norm.weight", "self_attn.q_norm.weight"}, {"attn_k_norm.weight", "self_attn.k_norm.weight"},
+    {"ffn_gate.weight", "mlp.gate_proj.weight"}, {"ffn_up.weight", "mlp.up_proj.weight"},
+    {"ffn_down.weight", "mlp.down_proj.weight"},
+    {"ffn_gate_inp.weight", "router.proj.weight"}, {"ffn_gate_inp.scale", "router.scale"},
+    {"ffn_down_exps.scale", "router.per_expert_scale"},
+    {"ffn_gate_up_exps.weight", "experts.%d.gate_up_proj"},
+    {"ffn_gate_exps.weight", "experts.%d.gate_proj"}, {"ffn_up_exps.weight", "experts.%d.up_proj"},
+    {"ffn_down_exps.weight", "experts.%d.down_proj"},
+    {"layer_output_scale.weight", "layer_scalar"},
+    {"inp_gate.weight", "per_layer_input_gate.weight"}, {"proj.weight", "per_layer_projection.weight"},
+    {"post_norm.weight", "post_per_layer_input_norm.weight"},
+    {NULL, NULL}};
+
 /* OLMoE (olmoe): conversion/olmo.py OlmoeModel, the checkpoint's names; q and k as the
  * checkpoint has them (no rotary permutation). */
 static const st_gg_name st_gg_olmoe_glob[] = {
@@ -549,6 +586,7 @@ static const st_gg_map st_gguf_maps[] = {
     {"olmoe", "model.layers.%d.", st_gg_olmoe_glob, st_gg_olmoe_layer, NULL, NULL},
     {"mimo2", "model.layers.%d.", st_gg_mimo_glob, st_gg_mimo_layer, NULL, NULL},
     {"ergo", "layers.%d.", st_gg_ergo_glob, st_gg_ergo_layer, NULL, NULL},
+    {"gemma4", "model.layers.%d.", st_gg_gemma4_glob, st_gg_gemma4_layer, NULL, NULL},
     {"glm-dsa", "model.layers.%d.", st_gg_gdsa_glob, st_gg_gdsa_layer, NULL, NULL},
     {"mistral-large4", "model.layers.%d.", st_gg_ml4_glob, st_gg_ml4_layer, NULL, NULL},
     {"glm5-next", "model.language_model.layers.%d.", st_gg_g5n_glob, st_gg_g5n_layer, NULL, NULL},

@@ -31,7 +31,14 @@ Every tensor is BF16 under the release's names (Gemma4ForCausalLM's: model.layer
 model.embed_tokens..., no lm_head as the head is tied), two shards and an index, as Google
 ships them. No tokenizer on purpose: without one the engine prints raw generated token ids.
 
-    python3 tools/make_gemma4_tiny.py --variant e --output gemma4_tiny_e
+--gguf also writes model.gguf: the same weights (F32, BF16 widened exactly) as llama.cpp's
+convert_hf_to_gguf.py writes Gemma 4 (conversion/gemma.py Gemma4Model: the names, the keys, the
+global layers' proportional RoPE as rope_freqs, 1 then 1e30, the experts' gate and up fused), and
+a 320-token SentencePiece-style tokenizer of Gemma 4's shape in its metadata, for gguf_import.
+Checked against that converter's own output on these fixtures: the same keys, tensor names,
+types and shapes, and the engine gives the same tokens from both.
+
+    python3 tools/make_gemma4_tiny.py --variant e --output gemma4_tiny_e [--gguf]
 """
 import argparse
 import json
@@ -217,12 +224,143 @@ def write_safetensors(path, tensors):
             fh.write(np.ascontiguousarray(arr).view(np.uint8).tobytes())
 
 
+GG_GLOBAL = {"model.embed_tokens.weight": "token_embd.weight", "model.norm.weight": "output_norm.weight",
+             "model.embed_tokens_per_layer.weight": "per_layer_token_embd.weight",
+             "model.per_layer_model_projection.weight": "per_layer_model_proj.weight",
+             "model.per_layer_projection_norm.weight": "per_layer_proj_norm.weight"}
+GG_LAYER = {"input_layernorm.weight": "attn_norm.weight", "post_attention_layernorm.weight": "post_attention_norm.weight",
+            "pre_feedforward_layernorm.weight": "ffn_norm.weight", "post_feedforward_layernorm.weight": "post_ffw_norm.weight",
+            "pre_feedforward_layernorm_2.weight": "pre_ffw_norm_2.weight",
+            "post_feedforward_layernorm_1.weight": "post_ffw_norm_1.weight",
+            "post_feedforward_layernorm_2.weight": "post_ffw_norm_2.weight",
+            "self_attn.q_proj.weight": "attn_q.weight", "self_attn.k_proj.weight": "attn_k.weight",
+            "self_attn.v_proj.weight": "attn_v.weight", "self_attn.o_proj.weight": "attn_output.weight",
+            "self_attn.q_norm.weight": "attn_q_norm.weight", "self_attn.k_norm.weight": "attn_k_norm.weight",
+            "mlp.gate_proj.weight": "ffn_gate.weight", "mlp.up_proj.weight": "ffn_up.weight",
+            "mlp.down_proj.weight": "ffn_down.weight", "router.proj.weight": "ffn_gate_inp.weight",
+            "router.scale": "ffn_gate_inp.scale", "router.per_expert_scale": "ffn_down_exps.scale",
+            "experts.gate_up_proj": "ffn_gate_up_exps.weight", "experts.down_proj": "ffn_down_exps.weight",
+            "layer_scalar": "layer_output_scale.weight", "per_layer_input_gate.weight": "inp_gate.weight",
+            "per_layer_projection.weight": "proj.weight", "post_per_layer_input_norm.weight": "post_norm.weight"}
+
+
+def tiny_tokenizer():
+    """320 tokens in Gemma 4's shape: <pad> <eos> <bos> <unk>, the 256 byte tokens, then pieces
+    over characters with U+2581 for a space; the merges that build the pieces."""
+    specials = ["<pad>", "<eos>", "<bos>", "<unk>"]
+    letters = list("abcdefghijklmnopqrstuvwxyz")
+    pieces = (["\u2581"] + letters + ["\u2581" + c for c in letters[:20]] +
+              ["th", "he", "in", "er", "an", "re", "on", "at", "en", "nd", "\u2581th", "\u2581the", "es"])
+    toks = specials + [f"<0x{b:02X}>" for b in range(256)] + pieces
+    vocab = {t: i for i, t in enumerate(toks)}
+    merges = []
+    for t in pieces:
+        for k in range(1, len(t)):
+            if t[:k] in vocab and t[k:] in vocab:
+                merges.append(f"{t[:k]} {t[k:]}")
+                break
+    types = [3] * 4 + [6] * 256 + [1] * len(pieces)   # CONTROL, BYTE, NORMAL
+    return toks, types, merges
+
+
+def gguf_bytes(kv, tensors, alignment=32):
+    """A GGUF v3 file: kv [(key, type, value)], tensors [(name, ggml_type, dims, payload)], dims in
+    ggml order (the row length first)."""
+    def string(text):
+        data = text.encode("utf-8")
+        return struct.pack("<Q", len(data)) + data
+
+    def value(vt, v):
+        if vt == 8:
+            return string(v)
+        if vt == 7:
+            return b"\x01" if v else b"\x00"
+        if vt == 9:
+            et, items = v
+            return struct.pack("<IQ", et, len(items)) + b"".join(value(et, item) for item in items)
+        return struct.pack({4: "<I", 5: "<i", 6: "<f"}[vt], v)
+
+    out = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(kv))
+    for key, vt, v in kv:
+        out += string(key) + struct.pack("<I", vt) + value(vt, v)
+    align = lambda n: (n + alignment - 1) // alignment * alignment
+    info, offset = b"", 0
+    for name, gtype, dims, payload in tensors:
+        info += string(name) + struct.pack("<I", len(dims)) + b"".join(struct.pack("<Q", d) for d in dims)
+        info += struct.pack("<IQ", gtype, offset)
+        offset = align(offset + len(payload))
+    out += info
+    out += b"\x00" * (align(len(out)) - len(out))
+    for _name, _gtype, _dims, payload in tensors:
+        out += payload + b"\x00" * (align(len(payload)) - len(payload))
+    return out
+
+
+def write_gguf(path, cfg, tensors):
+    """The weights (BF16 bit patterns) as llama.cpp's converter writes Gemma 4, in F32."""
+    U32, I32, F32, BOOL, STR, ARR = 4, 5, 6, 7, 8, 9
+    L, types = cfg["num_hidden_layers"], cfg["layer_types"]
+    src = kv_shared(cfg)
+    gkv = cfg.get("num_global_key_value_heads") or cfg["num_key_value_heads"]
+    kvh = [gkv if t == "full_attention" and cfg.get("attention_k_eq_v") else cfg["num_key_value_heads"] for t in types]
+    ffn = [cfg["intermediate_size"] * (2 if cfg.get("use_double_wide_mlp") and src[i] is not None else 1) for i in range(L)]
+    p = "gemma4."
+    kv = [("general.architecture", STR, "gemma4"), ("general.type", STR, "model"), ("general.name", STR, "gemma4 tiny")]
+    for k, v in (("block_count", L), ("context_length", cfg["max_position_embeddings"]),
+                 ("embedding_length", cfg["hidden_size"]), ("attention.head_count", cfg["num_attention_heads"])):
+        kv.append((p + k, U32, int(v)))
+    kv.append((p + "feed_forward_length", ARR, (I32, ffn)) if len(set(ffn)) > 1 else (p + "feed_forward_length", U32, ffn[0]))
+    kv.append((p + "attention.head_count_kv", ARR, (I32, kvh)) if len(set(kvh)) > 1 else (p + "attention.head_count_kv", U32, kvh[0]))
+    rp = cfg["rope_parameters"]
+    kv += [(p + "rope.freq_base", F32, float(rp["full_attention"]["rope_theta"])),
+           (p + "rope.freq_base_swa", F32, float(rp["sliding_attention"]["rope_theta"])),
+           (p + "attention.layer_norm_rms_epsilon", F32, float(cfg["rms_norm_eps"]))]
+    if cfg.get("enable_moe_block"):
+        kv += [(p + "expert_count", U32, cfg["num_experts"]), (p + "expert_used_count", U32, cfg["top_k_experts"])]
+    ghd, hd = cfg["global_head_dim"], cfg["head_dim"]
+    kv += [(p + "attention.key_length", U32, ghd), (p + "attention.value_length", U32, ghd),
+           ("general.file_type", U32, 0),
+           (p + "final_logit_softcapping", F32, float(cfg["final_logit_softcapping"])),
+           (p + "attention.sliding_window", U32, cfg["sliding_window"]),
+           (p + "attention.shared_kv_layers", U32, cfg.get("num_kv_shared_layers", 0)),
+           (p + "embedding_length_per_layer_input", U32, cfg.get("hidden_size_per_layer_input") or 0),
+           (p + "attention.sliding_window_pattern", ARR, (BOOL, [t == "sliding_attention" for t in types])),
+           (p + "attention.key_length_swa", U32, hd), (p + "attention.value_length_swa", U32, hd)]
+    if cfg.get("enable_moe_block"):
+        kv.append((p + "expert_feed_forward_length", U32, cfg["moe_intermediate_size"]))
+    kv += [(p + "rope.dimension_count", U32, ghd), (p + "rope.dimension_count_swa", U32, hd),
+           ("general.quantization_version", U32, 2)]
+    toks, ttypes, merges = tiny_tokenizer()
+    if len(toks) != cfg["vocab_size"]:
+        raise SystemExit("the tiny tokenizer does not cover the vocabulary")
+    kv += [("tokenizer.ggml.model", STR, "gemma4"), ("tokenizer.ggml.tokens", ARR, (STR, toks)),
+           ("tokenizer.ggml.scores", ARR, (F32, [0.0] * len(toks))), ("tokenizer.ggml.token_type", ARR, (I32, ttypes)),
+           ("tokenizer.ggml.merges", ARR, (STR, merges)),
+           ("tokenizer.ggml.bos_token_id", U32, cfg["bos_token_id"]), ("tokenizer.ggml.eos_token_id", U32, cfg["eos_token_id"]),
+           ("tokenizer.ggml.unknown_token_id", U32, 3), ("tokenizer.ggml.padding_token_id", U32, cfg["pad_token_id"]),
+           ("tokenizer.ggml.add_bos_token", BOOL, True), ("tokenizer.ggml.add_space_prefix", BOOL, False)]
+    # the global layers' proportional RoPE: 1 for the rotated pairs, 1e30 for the rest
+    angles = int(rp["full_attention"]["partial_rotary_factor"] * ghd // 2)
+    freqs = np.array([1.0] * angles + [1e30] * (ghd // 2 - angles), dtype=np.float32)
+    out = [("rope_freqs.weight", 0, [ghd // 2], freqs.tobytes())]
+    for name, bits in tensors.items():
+        if name in GG_GLOBAL:
+            gg = GG_GLOBAL[name]
+        else:
+            _, _, i, rest = name.split(".", 3)
+            gg = f"blk.{i}.{GG_LAYER[rest]}"
+        w = (bits.astype(np.uint32) << 16).view(np.float32)
+        out.append((gg, 0, list(reversed(w.shape)), np.ascontiguousarray(w).tobytes()))
+    Path(path).write_bytes(gguf_bytes(kv, out))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--variant", choices=sorted(VARIANTS), required=True)
     parser.add_argument("--output", default=None, help="the folder (default ./gemma4_tiny_<variant>)")
     parser.add_argument("--force", action="store_true", help="overwrite existing shards")
     parser.add_argument("--seed", type=int, default=None, help="a seed other than the committed one (tuning only)")
+    parser.add_argument("--gguf", action="store_true", help="also model.gguf, as llama.cpp's converter writes it")
     args = parser.parse_args()
     out = Path(args.output or f"./gemma4_tiny_{args.variant}")
     out.mkdir(parents=True, exist_ok=True)
@@ -243,6 +381,8 @@ def main():
     (out / "model.safetensors.index.json").write_text(json.dumps(
         {"metadata": {"total_size": total}, "weight_map": dict(sorted(weight_map.items()))}, indent=1) + "\n")
     (out / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+    if args.gguf:
+        write_gguf(out / "model.gguf", cfg, tensors)
     print(f"{out}: Gemma 4 '{args.variant}', {len(tensors)} tensors, {total / 1e6:.2f} MB BF16, "
           f"{cfg['num_hidden_layers']} layers, seed {args.seed if args.seed is not None else SEED[args.variant]}")
     return 0

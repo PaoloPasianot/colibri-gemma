@@ -13,6 +13,8 @@ What is checked, all token-exact (argmax, no tolerances):
     prefill in blocks of 3 and of 1 (the window rings and the shared KV across blocks)
   - the multimodal release's layout (model_type gemma4, the text model under text_config, its
     tensors under model.language_model.) gives the same tokens
+  - the fixture as a GGUF (model.gguf, llama.cpp's converter's layout, from make_gemma4_tiny.py
+    --gguf) through tools/gguf_import.py gives the same tokens, and its tokenizer
   - determinism (two identical runs, identical tokens)
   - block invariance, BIT for bit: every position's logits are the same bytes whatever the
     prefill blocks (256, 3, 1)
@@ -158,6 +160,33 @@ def check_release_layout(binary, fixture, reference):
         shutil.rmtree(copy.parent, ignore_errors=True)
 
 
+def check_gguf(binary, fixture, reference):
+    """model.gguf (llama.cpp's converter's layout) through gguf_import: the config read from its
+    metadata, the tensors under the checkpoint's names (st_gguf.h), the same tokens; and its
+    tokenizer, Gemma 4's SentencePiece-style BPE, round-trips a sentence."""
+    gguf = fixture / "model.gguf"
+    if not gguf.exists():
+        print("skip the GGUF: no model.gguf (make_gemma4_tiny.py --gguf)")
+        return
+    out = Path(tempfile.mkdtemp(prefix="gemma4-gguf-")) / "imported"
+    try:
+        r = subprocess.run([sys.executable, str(HERE.parent / "tools" / "gguf_import.py"), str(gguf), str(out)],
+                           capture_output=True, text=True, timeout=600)
+        if r.returncode != 0:
+            raise AssertionError(f"gguf_import failed:\n{r.stdout[-1500:]}{r.stderr[-1500:]}")
+        check_greedy(binary, out, reference, label="the GGUF through gguf_import")
+        env = dict(os.environ, **reference["engine_env"])
+        # bytes, not text: a random model's token may be one byte of a character (<0x99>)
+        r = subprocess.run([binary, str(out), "--prompt", "the theater on the earth", "--ngen", "1"],
+                           env=env, capture_output=True, timeout=600)
+        if r.returncode != 0:
+            raise AssertionError(f"the GGUF's tokenizer: engine exited {r.returncode}:\n"
+                                 f"{r.stderr.decode('utf-8', 'replace')[-1500:]}")
+        print("ok the GGUF's tokenizer: a prompt encoded and a token decoded")
+    finally:
+        shutil.rmtree(out.parent, ignore_errors=True)
+
+
 def check_bites(binary, fixture, reference, tensor):
     """One weight tensor scaled by -1: the tokens must change, or the comparison accepts anything."""
     copy = Path(tempfile.mkdtemp(prefix="gemma4-bite-")) / "fixture"
@@ -204,6 +233,7 @@ def main():
     check_greedy(binary, fixture, reference, label="prefill in blocks of 3", extra={"GEMMA4_CHUNK": "3"})
     check_greedy(binary, fixture, reference, label="prefill one token at a time", extra={"GEMMA4_CHUNK": "1"})
     check_release_layout(binary, fixture, reference)
+    check_gguf(binary, fixture, reference)
     check_determinism(binary, fixture, reference)
     check_block_invariance(binary, fixture, reference)
     bite = "model.layers.2.experts.gate_up_proj" if args.variant == "moe" else "model.embed_tokens_per_layer.weight"
