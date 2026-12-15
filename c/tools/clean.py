@@ -46,6 +46,7 @@ FILES = [
     "deepseek_v41", "deepseek_v41.exe",
     "hy4_flash", "hy4_flash.exe",
     "ergo", "ergo.exe",
+    "gemma4", "gemma4.exe",
     "mimo", "mimo.exe",
     "qwenimage", "qwenimage.exe",
     "laya", "laya.exe",

@@ -1911,6 +1911,29 @@ ergo-tiny-check: ergo-tiny-generate ergo$(EXE)
 ergo-tiny-serve-check: ergo-tiny-generate ergo$(EXE)
 	ERGO_TINY=./ergo_tiny $(PYTHON) -m unittest -v tests.test_ergo_prefix_store
 
+# Google Gemma 4 (and MedGemma 2): one file reading the release as it is (Google's safetensors,
+# or a GGUF through gguf_import) -- sliding and global layers, per-layer embeddings, the shared
+# KV of E2B/E4B, the routed experts of 26B-A4B. CPU for now.
+ifneq ($(EXE),)
+.PHONY: gemma4
+gemma4: gemma4$(EXE)
+endif
+gemma4$(EXE): gemma4.c .build-config
+	$(CC) $(CFLAGS) gemma4.c -o gemma4$(EXE) $(LDFLAGS)
+
+# Tiny Gemma 4 fixtures + transformers oracle, the Ergo pattern: the generator is numpy and
+# deterministic; the references (tests/gemma4_tiny_ref_<variant>.json) are committed and come
+# from transformers' own Gemma 4 code (tools/make_gemma4_ref.py, maintainer-run,
+# SHA-256-pinned), so CI needs neither torch nor network. Two variants: e (E2B/E4B's shape)
+# and moe (26B-A4B's).
+.PHONY: gemma4-tiny-generate gemma4-tiny-check
+gemma4-tiny-generate:
+	$(PYTHON) tools/make_gemma4_tiny.py --variant e --output ./gemma4_tiny_e --force
+	$(PYTHON) tools/make_gemma4_tiny.py --variant moe --output ./gemma4_tiny_moe --force
+gemma4-tiny-check: gemma4-tiny-generate gemma4$(EXE)
+	$(PYTHON) tests/gemma4_tiny_harness.py --binary ./gemma4$(EXE) --variant e --fixture ./gemma4_tiny_e
+	$(PYTHON) tests/gemma4_tiny_harness.py --binary ./gemma4$(EXE) --variant moe --fixture ./gemma4_tiny_moe
+
 # Xiaomi MiMo-V2.6 (Flash 309B, Pro 1.02T): one file plus its ViT header, reading the
 # release as it is -- MXFP4 experts streamed per layer, FP8/BF16 dense resident.
 ifneq ($(EXE),)

@@ -218,3 +218,8 @@ c/qwen36_tiny_mtp*/
 c/qwen4_moe_tiny/
 c/tests/qwen4_moe_layers
 c/tests/qwen4_moe_layers.exe
+# Gemma 4: the engine and the tiny fixtures tools/make_gemma4_tiny.py regenerates
+c/gemma4
+c/gemma4.exe
+c/gemma4_tiny_e/
+c/gemma4_tiny_moe/

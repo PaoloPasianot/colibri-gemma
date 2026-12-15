@@ -1,0 +1,1011 @@
+/* gemma4.c -- Google Gemma 4 (and MedGemma 2, which is Gemma 4 underneath), the text model.
+ *
+ * The checkpoint is read as it is: Google's safetensors (Gemma4ForCausalLM's names,
+ * model.layers.N..., or the multimodal release's model.language_model.layers.N...), BF16, F16
+ * or F32, or a GGUF through tools/gguf_import.py (st_gguf.h lists its tensors under those
+ * names, its blocks kept as the file has them).
+ *
+ * What makes Gemma 4 Gemma 4, each mirroring transformers' models/gemma4/modeling_gemma4.py:
+ *   layers      "sliding_attention" (a window of sliding_window keys, itself included) and
+ *               "full_attention" ones, five to one on the releases, the last always full
+ *   heads       a global layer's head is wider (global_head_dim, 512 on the releases against
+ *               256) and may have its own number of KV heads (num_global_key_value_heads);
+ *               with attention_k_eq_v (26B, 31B) a global layer has no v_proj: its values are
+ *               its keys' projection, before the key norm
+ *   attention   an RMSNorm (weighted) on every q and k head, an unweighted one on every v head,
+ *               the scores scaled by 1 (the norms do it)
+ *   RoPE        rotate_half pairs (j, j + hd/2); the sliding layers at rope_theta 10k over the
+ *               whole head, the global ones "proportional": the first partial_rotary_factor *
+ *               hd / 2 pairs at 1M with the exponent over the whole head, the rest unrotated
+ *   sandwich    four norms a layer: before and after attention, before and after the MLP
+ *   MLP         GELU (tanh) gated: down(gelu(gate x) * up x); twice as wide on the KV-shared
+ *               layers with use_double_wide_mlp (E2B)
+ *   MoE         (26B-A4B) the dense MLP of every layer beside routed experts, each branch with
+ *               its own norms: the router reads the attention's residual through an unweighted
+ *               RMSNorm, times a scale vector and 1/sqrt(hidden), softmax over the experts, the
+ *               top-k renormalised and times a scale per expert; gate and up of an expert fused
+ *               [2I, H]
+ *   KV sharing  (E2B, E4B) the last num_kv_shared_layers layers own no k/v projection: they
+ *               read the K/V of the last earlier layer of their own type
+ *   PLE         (E2B, E4B) per-layer embeddings: a second table, a row of layers x P a token,
+ *               added to a projection of the embedding; each layer gates its slice into the
+ *               residual after the MLP
+ *   the rest    a scalar a layer on its output, the embedding times sqrt(hidden) and tied to
+ *               the head, the logits capped: cap * tanh(x / cap)
+ *
+ * Held to transformers' own code through tools/make_gemma4_ref.py (the modeling file pinned
+ * by SHA-256) on the tiny fixtures of tools/make_gemma4_tiny.py (tests/gemma4_tiny_harness.py).
+ *
+ * By hand: gemma4 <model dir> [--ids "1 2 3" | --prompt TEXT] [--ngen N]
+ *   GEMMA4_DENSE_BITS  0: the matrices as the checkpoint has them (the default; a GGUF's blocks
+ *                      always are), 8: int8 rows, 32: f32 (the oracle's)
+ *   GEMMA4_CTX         the context (default 8192)
+ *   GEMMA4_CHUNK       the rows a prefill block (default 256)
+ *   GEMMA4_LOGITS      a file: every prompt row's logits, f32 [n][vocab] (teacher forcing)
+ */
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <math.h>
+#include <errno.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+#include "cpu_check.h"
+#include "cli_args.h"
+#include "compat.h"
+#include "json.h"
+#define ST_GGUF   /* a gguf_import folder reads as the checkpoint (st_gguf.h) */
+#include "st.h"
+#include "quant.h"
+#include "ggml_quants.h"
+#include "omp_tune.h"
+#include "tok.h"
+#include "stop_ids.h"
+
+#define G4_MAX_LAYERS 128
+#define G4_MAX_TOPK 16
+#define G4_MAX_HEAD 1024
+
+/* ------------------------------------------------------------------ utils ---- */
+
+static double now_s(void) { return compat_now_s(); }
+static double rss_gb(void) { return compat_rss_gb(); }
+
+static void *xmalloc(size_t bytes, const char *what) {
+    void *p = malloc(bytes ? bytes : 1);
+    if (!p) { fprintf(stderr, "[gemma4] out of memory allocating %s (%zu bytes)\n", what, bytes); exit(1); }
+    return p;
+}
+static void *xcalloc(size_t n, size_t size, const char *what) {
+    void *p = calloc(n ? n : 1, size ? size : 1);
+    if (!p) { fprintf(stderr, "[gemma4] out of memory allocating %s\n", what); exit(1); }
+    return p;
+}
+static int env_int(const char *name, int fallback) {
+    const char *v = getenv(name);
+    return (v && *v) ? atoi(v) : fallback;
+}
+
+/* torch's gelu(approximate="tanh") in float32: 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3))) */
+static inline float gelu_tanh(float x) {
+    const float k_beta = 0.7978845608028654f, k_kappa = 0.044715f;
+    return 0.5f * x * (1.0f + tanhf(k_beta * (x + k_kappa * x * x * x)));
+}
+
+/* ---------------------------------------------------------------- config ---- */
+
+typedef struct {
+    int vocab, hidden, n_layers, heads, inter, window, max_positions;
+    float eps, softcap;
+    float theta_swa, theta_full, full_factor;   /* full_factor: RoPE "factor" (inv_freq / factor) */
+    int full_proportional;                      /* the global layers' RoPE: 1 proportional, 0 default */
+    float full_partial;                         /* partial_rotary_factor of the global layers */
+    int tied;
+    /* per layer */
+    int global[G4_MAX_LAYERS];   /* 1: full attention */
+    int hd[G4_MAX_LAYERS];       /* head dim */
+    int kvh[G4_MAX_LAYERS];      /* KV heads */
+    int k_eq_v[G4_MAX_LAYERS];   /* values are the keys' projection (no v_proj) */
+    int src[G4_MAX_LAYERS];      /* the layer whose K/V this one reads: itself, or a producer */
+    int ffn[G4_MAX_LAYERS];      /* the dense MLP's width */
+    /* per-layer embeddings */
+    int ple, ple_vocab;          /* ple: hidden_size_per_layer_input, 0 for none */
+    /* MoE */
+    int moe, n_experts, topk, moe_inter;
+    char prefix[64];             /* the text model's tensor names start with this */
+} Cfg;
+
+static double jnum(jval *o, const char *key, double fallback) {
+    jval *v = o ? json_get(o, key) : NULL;
+    return (v && v->t == J_NUM) ? v->num : fallback;
+}
+static int jbool(jval *o, const char *key, int fallback) {
+    jval *v = o ? json_get(o, key) : NULL;
+    return v && v->t == J_BOOL ? v->boolean : fallback;
+}
+static char *read_text(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END); long size = ftell(f); fseek(f, 0, SEEK_SET);
+    if (size < 0 || size > (64l << 20)) { fclose(f); return NULL; }
+    char *text = xmalloc((size_t)size + 1, path);
+    if (fread(text, 1, (size_t)size, f) != (size_t)size) { fclose(f); free(text); return NULL; }
+    text[size] = 0; fclose(f);
+    return text;
+}
+static void die_cfg(const char *what) {
+    fprintf(stderr, "[gemma4] config.json: %s -- refusing\n", what);
+    exit(1);
+}
+
+/* The text model's config: the file's root (model_type gemma4_text), or its text_config (the
+ * multimodal release, model_type gemma4). Read as Gemma4TextConfig.__post_init__ reads it. */
+static void load_cfg(Cfg *c, const char *dir) {
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/config.json", dir);
+    char *text = read_text(path);
+    if (!text) { fprintf(stderr, "[gemma4] cannot read %s\n", path); exit(1); }
+    char *arena = NULL;
+    jval *root = json_parse(text, &arena);
+    if (!root) die_cfg("not JSON");
+    jval *mt = json_get(root, "model_type");
+    if (!mt || mt->t != J_STR) die_cfg("no model_type");
+    jval *tc = root;
+    if (!strcmp(mt->str, "gemma4")) {
+        tc = json_get(root, "text_config");
+        if (!tc || tc->t != J_OBJ) die_cfg("model_type gemma4 without a text_config");
+    } else if (strcmp(mt->str, "gemma4_text")) die_cfg("model_type is neither gemma4 nor gemma4_text");
+    memset(c, 0, sizeof(*c));
+    c->vocab = (int)jnum(tc, "vocab_size", 262144);
+    c->hidden = (int)jnum(tc, "hidden_size", 0);
+    c->n_layers = (int)jnum(tc, "num_hidden_layers", 0);
+    c->heads = (int)jnum(tc, "num_attention_heads", 0);
+    c->inter = (int)jnum(tc, "intermediate_size", 0);
+    c->window = (int)jnum(tc, "sliding_window", 512);
+    c->max_positions = (int)jnum(tc, "max_position_embeddings", 131072);
+    c->eps = (float)jnum(tc, "rms_norm_eps", 1e-6);
+    c->softcap = (float)jnum(tc, "final_logit_softcapping", 0.0);
+    c->tied = jbool(tc, "tie_word_embeddings", jbool(root, "tie_word_embeddings", 1));
+    const int base_hd = (int)jnum(tc, "head_dim", 256), base_kvh = (int)jnum(tc, "num_key_value_heads", 0);
+    const int k_eq_v = jbool(tc, "attention_k_eq_v", 0);
+    jval *act = json_get(tc, "hidden_activation");
+    if (act && act->t == J_STR && strcmp(act->str, "gelu_pytorch_tanh")) die_cfg("hidden_activation is not gelu_pytorch_tanh");
+    jval *bidi = json_get(tc, "use_bidirectional_attention");
+    if (bidi && bidi->t == J_STR && !strcmp(bidi->str, "all")) die_cfg("use_bidirectional_attention \"all\" (an encoder, not a chat model)");
+    if (c->n_layers < 1 || c->n_layers > G4_MAX_LAYERS) die_cfg("num_hidden_layers out of range");
+    /* the layer types: the list, or five sliding to one full (sliding_window_pattern 6); the last full */
+    jval *lt = json_get(tc, "layer_types");
+    for (int i = 0; i < c->n_layers; i++) c->global[i] = (i + 1) % 6 == 0;
+    if (lt && lt->t == J_ARR) {
+        if (lt->len != c->n_layers) die_cfg("layer_types must list every layer");
+        for (int i = 0; i < c->n_layers; i++) {
+            jval *v = lt->kids[i];
+            if (!v || v->t != J_STR) die_cfg("layer_types holds a non-string");
+            if (!strcmp(v->str, "full_attention")) c->global[i] = 1;
+            else if (!strcmp(v->str, "sliding_attention")) c->global[i] = 0;
+            else die_cfg("layer_types: unknown attention");
+        }
+    }
+    c->global[c->n_layers - 1] = 1;   /* transformers forces it */
+    /* a global layer's head and KV heads: per_layer_config when the file has it (a config
+     * transformers wrote), else global_head_dim (512 when absent) and num_global_key_value_heads,
+     * the latter only with attention_k_eq_v */
+    const int ghd = (int)jnum(tc, "global_head_dim", 512);
+    const int gkvh_cfg = (int)jnum(tc, "num_global_key_value_heads", 0);
+    jval *plc = json_get(tc, "per_layer_config");
+    for (int i = 0; i < c->n_layers; i++) {
+        c->hd[i] = base_hd; c->kvh[i] = base_kvh;
+        c->k_eq_v[i] = k_eq_v && c->global[i];
+        if (plc && plc->t == J_OBJ) {
+            char key[16]; snprintf(key, sizeof(key), "%d", i);
+            jval *e = json_get(plc, key);
+            if (e && e->t == J_OBJ) {
+                c->hd[i] = (int)jnum(e, "head_dim", c->hd[i]);
+                c->kvh[i] = (int)jnum(e, "num_key_value_heads", c->kvh[i]);
+            }
+        } else if (c->global[i]) {
+            c->hd[i] = ghd;
+            if (k_eq_v && gkvh_cfg > 0) c->kvh[i] = gkvh_cfg;
+        }
+    }
+    /* RoPE by layer type */
+    c->theta_swa = 10000.0f; c->theta_full = 1000000.0f; c->full_partial = 0.25f; c->full_proportional = 1;
+    c->full_factor = 1.0f;
+    jval *rp = json_get(tc, "rope_parameters");
+    if (rp && rp->t == J_OBJ) {
+        jval *sw = json_get(rp, "sliding_attention"), *fu = json_get(rp, "full_attention");
+        if (sw && sw->t == J_OBJ) {
+            c->theta_swa = (float)jnum(sw, "rope_theta", c->theta_swa);
+            jval *ty = json_get(sw, "rope_type");
+            if (ty && ty->t == J_STR && strcmp(ty->str, "default")) die_cfg("sliding layers' rope_type is not default");
+        }
+        if (fu && fu->t == J_OBJ) {
+            c->theta_full = (float)jnum(fu, "rope_theta", c->theta_full);
+            jval *ty = json_get(fu, "rope_type");
+            if (ty && ty->t == J_STR) {
+                if (!strcmp(ty->str, "proportional")) c->full_proportional = 1;
+                else if (!strcmp(ty->str, "default")) c->full_proportional = 0;
+                else die_cfg("global layers' rope_type is neither proportional nor default");
+            }
+            c->full_partial = (float)jnum(fu, "partial_rotary_factor", c->full_proportional ? 1.0 : 1.0);
+            c->full_factor = (float)jnum(fu, "factor", 1.0);
+        }
+    }
+    /* KV sharing: layers [first, L) read the last earlier layer of their own type */
+    const int shared = (int)jnum(tc, "num_kv_shared_layers", 0);
+    const int first = c->n_layers - shared;
+    if (shared < 0 || first < 1) die_cfg("num_kv_shared_layers out of range");
+    for (int i = 0; i < c->n_layers; i++) {
+        c->src[i] = i;
+        if (i < first) continue;
+        int s = -1;
+        for (int j = 0; j < first; j++) if (c->global[j] == c->global[i]) s = j;
+        if (s < 0) die_cfg("a KV-shared layer whose type no earlier layer has");
+        c->src[i] = s;
+    }
+    const int double_wide = jbool(tc, "use_double_wide_mlp", 0);
+    for (int i = 0; i < c->n_layers; i++) c->ffn[i] = c->inter * (double_wide && c->src[i] != i ? 2 : 1);
+    c->ple = (int)jnum(tc, "hidden_size_per_layer_input", 0);
+    c->ple_vocab = (int)jnum(tc, "vocab_size_per_layer_input", c->vocab);
+    c->moe = jbool(tc, "enable_moe_block", 0);
+    if (c->moe) {
+        c->n_experts = (int)jnum(tc, "num_experts", 0);
+        c->topk = (int)jnum(tc, "top_k_experts", 0);
+        c->moe_inter = (int)jnum(tc, "moe_intermediate_size", 0);
+    }
+    /* Everything below sizes a buffer or indexes one: refuse a config that would overflow one. */
+    if (c->vocab < 2 || c->vocab > (1 << 22)) die_cfg("vocab_size out of range");
+    if (c->hidden < 8 || c->hidden > 65536) die_cfg("hidden_size out of range");
+    if (c->heads < 1 || c->heads > 1024) die_cfg("num_attention_heads out of range");
+    if (c->inter < 1 || c->inter > (1 << 20)) die_cfg("intermediate_size out of range");
+    for (int i = 0; i < c->n_layers; i++) {
+        if (c->hd[i] < 2 || c->hd[i] % 2 || c->hd[i] > G4_MAX_HEAD) die_cfg("a head dim out of range");
+        if (c->kvh[i] < 1 || c->heads % c->kvh[i]) die_cfg("attention heads must be a multiple of the KV heads");
+        if (c->heads / c->kvh[i] > 64) die_cfg("more than 64 query heads a KV head");
+        if (c->src[i] != i && (c->hd[c->src[i]] != c->hd[i] || c->kvh[c->src[i]] != c->kvh[i]))
+            die_cfg("a KV-shared layer whose heads differ from its producer's");
+    }
+    if (c->window < 1 || c->window > (1 << 20)) die_cfg("sliding_window out of range");
+    if (!(c->eps > 0) || !(c->eps < 1)) die_cfg("rms_norm_eps out of range");
+    if (!(c->theta_swa > 0) || !(c->theta_full > 0) || !(c->full_factor > 0)) die_cfg("rope_theta out of range");
+    if (!(c->full_partial > 0) || c->full_partial > 1) die_cfg("partial_rotary_factor out of range");
+    if (c->softcap < 0) die_cfg("final_logit_softcapping out of range");
+    if (c->ple < 0 || c->ple > 65536 || (c->ple && (c->ple_vocab < 1 || c->ple_vocab > (1 << 22)))) die_cfg("the per-layer embeddings out of range");
+    if (c->moe) {
+        if (c->n_experts < 1 || c->n_experts > 4096) die_cfg("num_experts out of range");
+        if (c->topk < 1 || c->topk > G4_MAX_TOPK || c->topk > c->n_experts) die_cfg("top_k_experts out of range");
+        if (c->moe_inter < 1 || c->moe_inter > 65536) die_cfg("moe_intermediate_size out of range");
+    }
+    if (c->max_positions < 1) c->max_positions = 131072;
+    json_free(root); free(arena); free(text);
+}
+
+/* ----------------------------------------------------------- dense weights ---- */
+
+/* A matrix [O, I]: the checkpoint's BF16 (GEMMA4_DENSE_BITS=0, the default), int8 per row (8),
+ * f32 (32, the oracle's), or a GGUF's blocks as the file has them. */
+enum { DW_F32 = 0, DW_BF16 = 1, DW_I8 = 3, DW_GQ = 4 };
+typedef struct {
+    int fmt, O, I, gqt;   /* gqt: a GGUF's ggml type (DW_GQ) */
+    void *w;              /* f32 / bf16 / int8 / blocks */
+    float *s;             /* I8: [O] */
+} DW;
+static int g_dense_bits = 0;
+
+static void matmul_bf16(float *y, const float *x, const uint16_t *W, int S, int I, int O) {
+    #pragma omp parallel for schedule(static)
+    for (int o = 0; o < O; o++) {
+        const uint16_t *w = W + (int64_t)o * I;
+        for (int s = 0; s < S; s++) {
+            const float *xs = x + (int64_t)s * I;
+            float a = 0; int i = 0;
+#ifdef __AVX2__
+            __m256 acc = _mm256_setzero_ps();
+            for (; i + 8 <= I; i += 8)
+                acc = _mm256_fmadd_ps(_mm256_loadu_ps(xs + i), bf16_decode8(w + i), acc);
+            a = hsum256(acc);
+#endif
+            for (; i < I; i++) a += xs[i] * bf16_to_f32(w[i]);
+            y[(int64_t)s * O + o] = a;
+        }
+    }
+}
+
+static void dw_matmul(float *y, const float *x, int S, const DW *d) {
+    switch (d->fmt) {
+    case DW_F32:  matmul(y, x, (const float *)d->w, S, d->I, d->O); break;
+    case DW_BF16: matmul_bf16(y, x, (const uint16_t *)d->w, S, d->I, d->O); break;
+    case DW_I8:   matmul_q(y, x, (const int8_t *)d->w, d->s, S, d->I, d->O); break;
+    case DW_GQ:
+        if (gq_matmul(y, x, (const uint8_t *)d->w, d->gqt, S, d->I, d->O) < 0) {
+            fprintf(stderr, "[gemma4] a %s matrix has no CPU form here\n", gq_type_name(d->gqt)); exit(1);
+        }
+        break;
+    }
+}
+
+static void dw_free(DW *d) { free(d->w); free(d->s); memset(d, 0, sizeof(*d)); }
+
+/* f32 rows [O, I] into the configured form; takes ownership */
+static void dw_from_f32(DW *d, float *w, int O, int I) {
+    d->O = O; d->I = I; d->s = NULL;
+    if (g_dense_bits == 8) {
+        d->fmt = DW_I8;
+        d->w = xmalloc((size_t)O * I, "int8 weights");
+        d->s = xmalloc((size_t)O * sizeof(float), "int8 scales");
+        quantize_rows(w, (int8_t *)d->w, d->s, O, I, 8);
+        free(w);
+    } else { d->fmt = DW_F32; d->w = w; }
+}
+
+static st_tensor *need_shape(shards *S, const char *name, int rank, const int64_t *shape) {
+    st_tensor *t = st_find(S, name);
+    if (!t) st_die_missing(S, name);
+    int ok = t->rank == rank;
+    for (int k = 0; ok && k < rank; k++) ok = t->shape[k] == shape[k];
+    if (!ok) {
+        fprintf(stderr, "[gemma4] %s: rank %d [", name, t->rank);
+        for (int k = 0; k < t->rank; k++) fprintf(stderr, "%s%lld", k ? ", " : "", (long long)t->shape[k]);
+        fprintf(stderr, "], expected [");
+        for (int k = 0; k < rank; k++) fprintf(stderr, "%s%lld", k ? ", " : "", (long long)shape[k]);
+        fprintf(stderr, "] -- refusing (untrusted container)\n");
+        exit(1);
+    }
+    return t;
+}
+
+/* A matrix [O, I] at element `off` of tensor `name` (a whole 2-D tensor, or one expert's slice
+ * of a 3-D one): a GGUF's blocks kept as they are; BF16 kept (GEMMA4_DENSE_BITS=0) or widened;
+ * F16 and F32 into the configured form. */
+static void dw_load_at(DW *d, shards *S, const char *name, int64_t off, int O, int I) {
+    memset(d, 0, sizeof(*d));
+    st_tensor *t = st_find(S, name);
+    if (!t) st_die_missing(S, name);
+    const int64_t n = (int64_t)O * I;
+    if (off < 0 || off > t->numel || n > t->numel - off) {
+        fprintf(stderr, "[gemma4] %s: [%d, %d] at %lld is outside the tensor -- refusing\n", name, O, I, (long long)off); exit(1);
+    }
+    d->O = O; d->I = I;
+    if (st_is_ggml(t->dtype)) {   /* a GGUF's blocks, kept as the file has them */
+        const int gt = st_ggml_type(t->dtype);
+        const int64_t rb = gq_row_bytes(gt, I);
+        if (rb <= 0 || off % I || t->shape[t->rank - 1] != I) {
+            fprintf(stderr, "[gemma4] %s: %s rows of %d are not whole blocks -- refusing\n", name, gq_type_name(gt), I); exit(1);
+        }
+        const int64_t row0 = off / I, bytes = rb * O;
+        if ((row0 + O) * rb > t->nbytes) { fprintf(stderr, "[gemma4] %s: short of blocks -- refusing\n", name); exit(1); }
+        d->fmt = DW_GQ; d->gqt = gt;
+        d->w = xmalloc((size_t)bytes, name);
+        st_pread_full(t->fd, d->w, bytes, t->off + row0 * rb, "pread blocks");
+        return;
+    }
+    if (t->dtype == 0 && g_dense_bits == 0) {   /* BF16 as it is */
+        if (t->nbytes != t->numel * 2) { fprintf(stderr, "[gemma4] %s: bytes and shape disagree -- refusing\n", name); exit(1); }
+        d->fmt = DW_BF16;
+        d->w = xmalloc((size_t)n * 2, name);
+        st_pread_full(t->fd, d->w, n * 2, t->off + off * 2, "pread bf16");
+        return;
+    }
+    float *w = xmalloc((size_t)n * sizeof(float), name);
+    st_read_slice_f32(S, name, off, n, w, 0);
+    if (g_dense_bits == 0 || g_dense_bits == 32) { d->fmt = DW_F32; d->w = w; return; }
+    dw_from_f32(d, w, O, I);
+}
+static void dw_load(DW *d, shards *S, const char *name, int O, int I) {
+    st_tensor *t = st_find(S, name);
+    if (!t) st_die_missing(S, name);
+    if (t->numel != (int64_t)O * I) {
+        int64_t sh[2] = {O, I};
+        need_shape(S, name, 2, sh);
+    }
+    dw_load_at(d, S, name, 0, O, I);
+}
+
+/* a vector of n floats (the norms, the scales), whatever float type the file has */
+static float *load_vec(shards *S, const char *name, int n) {
+    st_tensor *t = st_find(S, name);
+    if (!t) st_die_missing(S, name);
+    if (t->numel != n) { fprintf(stderr, "[gemma4] %s: %lld elements, expected %d -- refusing\n", name, (long long)t->numel, n); exit(1); }
+    float *out = xmalloc((size_t)n * sizeof(float), name);
+    if (st_is_ggml(t->dtype)) {
+        uint8_t *raw = xmalloc((size_t)t->nbytes, name);
+        st_pread_full(t->fd, raw, t->nbytes, t->off, "pread vector");
+        if (gq_dequant_row(st_ggml_type(t->dtype), raw, out, n) < 0) { fprintf(stderr, "[gemma4] %s: no reader for its type\n", name); exit(1); }
+        free(raw);
+    } else st_read_f32(S, name, out, 0);
+    return out;
+}
+
+/* A table read a row at a time from the file (the embedding, the per-layer embeddings): float
+ * rows, or a GGUF's blocks */
+typedef struct { int fd; int64_t off; int dtype; int64_t rows, cols, rb; } RowTab;
+static void rowtab_open(RowTab *r, shards *S, const char *name, int64_t rows, int64_t cols) {
+    st_tensor *t = st_find(S, name);
+    if (!t) st_die_missing(S, name);
+    if (t->numel != rows * cols) { fprintf(stderr, "[gemma4] %s: not [%lld, %lld] -- refusing\n", name, (long long)rows, (long long)cols); exit(1); }
+    r->fd = t->fd; r->off = t->off; r->dtype = t->dtype; r->rows = rows; r->cols = cols;
+    if (st_is_ggml(t->dtype)) r->rb = gq_row_bytes(st_ggml_type(t->dtype), cols);
+    else if (t->dtype == 2) r->rb = cols * 4;
+    else if (t->dtype == 0 || t->dtype == 1) r->rb = cols * 2;
+    else { fprintf(stderr, "[gemma4] %s: %s rows have no reader\n", name, st_dtype_name(t->dtype)); exit(1); }
+    if (r->rb <= 0 || r->rb * rows != t->nbytes) { fprintf(stderr, "[gemma4] %s: bytes and shape disagree -- refusing\n", name); exit(1); }
+}
+static void rowtab_read(const RowTab *r, int64_t row, float *out) {
+    if (row < 0 || row >= r->rows) { fprintf(stderr, "[gemma4] row %lld outside the table\n", (long long)row); exit(1); }
+    uint8_t *raw = xmalloc((size_t)r->rb, "table row");
+    st_pread_full(r->fd, raw, r->rb, r->off + row * r->rb, "pread row");
+    if (st_is_ggml(r->dtype)) gq_dequant_row(st_ggml_type(r->dtype), raw, out, r->cols);
+    else if (r->dtype == 2) memcpy(out, raw, (size_t)r->cols * 4);
+    else if (r->dtype == 0) bf16_to_f32_bulk((uint16_t *)raw, out, r->cols);
+    else f16_to_f32_bulk((uint16_t *)raw, out, r->cols);
+    free(raw);
+}
+
+/* ------------------------------------------------------------------ model ---- */
+
+typedef struct {
+    float *ln_in, *ln_post_attn, *ln_pre_ffn, *ln_post_ffn, scalar;
+    float *qn, *kn;               /* [hd]; kn NULL on a KV-shared layer */
+    DW q, k, v, o;                /* k, v empty on a KV-shared layer, v empty with k_eq_v */
+    DW gate, up, down;            /* the dense MLP */
+    /* MoE */
+    float *router, *rscale, *pes; /* [E, H], [H], [E] */
+    float *ln_pre_ffn2, *ln_post_ffn1, *ln_post_ffn2;
+    DW *egu, *edown;              /* [E]: gate|up [2I, H], down [H, I] */
+    /* PLE */
+    DW ple_gate, ple_proj;        /* [P, H], [H, P] */
+    float *ln_ple;
+    /* KV (a layer that owns it): a global layer [ctx][kvh][hd]; a sliding one a ring of rows */
+    float *K, *V;
+    int *ring_pos;
+    int rows;
+} Layer;
+
+typedef struct {
+    Cfg c;
+    shards S;
+    Layer L[G4_MAX_LAYERS];
+    RowTab embed, ple_tab;
+    DW head, ple_model_proj;      /* the head (the embedding when tied); [L*P, H] */
+    float *norm, *ple_norm;
+    float embed_scale, ple_scale, ple_proj_scale, router_root;
+    float inv_swa[G4_MAX_HEAD / 2], inv_full[G4_MAX_HEAD / 2];
+    int ctx, pos, chunk;
+} Model;
+
+static void rope_tables(Model *m) {
+    const Cfg *c = &m->c;
+    int hs = 0, hf = 0;
+    for (int i = 0; i < c->n_layers; i++) { if (c->global[i]) hf = c->hd[i]; else hs = c->hd[i]; }
+    /* "default": 1 / theta^(2j / hd) over the whole head, float32 as torch builds it */
+    for (int j = 0; j < hs / 2; j++)
+        m->inv_swa[j] = 1.0f / powf(c->theta_swa, (float)(2 * j) / (float)hs);
+    /* "proportional": the first int(partial * hd // 2) pairs, the exponent over the whole head,
+     * the rest 0 (cos 1, sin 0: unrotated); then / factor */
+    const int angles = c->full_proportional ? (int)floor((double)c->full_partial * hf / 2.0) : hf / 2;
+    for (int j = 0; j < hf / 2; j++)
+        m->inv_full[j] = j < angles ? 1.0f / powf(c->theta_full, (float)(2 * j) / (float)hf) / c->full_factor : 0.0f;
+}
+
+/* rotate_half on one head: (x_j, x_{j+h}) by the angle pos * inv[j] */
+static void rope_head(float *x, int hd, const float *inv, int pos) {
+    const int h = hd / 2;
+    for (int j = 0; j < h; j++) {
+        if (inv[j] == 0.0f) continue;
+        const float ang = (float)pos * inv[j], cs = cosf(ang), sn = sinf(ang);
+        const float a = x[j], b = x[j + h];
+        x[j] = a * cs - b * sn;
+        x[j + h] = b * cs + a * sn;
+    }
+}
+
+/* x * (mean(x^2) + eps)^-0.5, times w when given (Gemma4RMSNorm, float32) */
+static void rmsnorm(float *out, const float *x, const float *w, int n, float eps) {
+    double ss = 0;
+    for (int i = 0; i < n; i++) ss += (double)x[i] * x[i];
+    const float r = (float)(1.0 / sqrt(ss / n + eps));
+    if (w) for (int i = 0; i < n; i++) out[i] = (x[i] * r) * w[i];
+    else for (int i = 0; i < n; i++) out[i] = x[i] * r;
+}
+
+static void kv_alloc(Model *m, int ctx) {
+    Cfg *c = &m->c;
+    m->ctx = ctx;
+    for (int li = 0; li < c->n_layers; li++) {
+        Layer *l = &m->L[li];
+        if (c->src[li] != li) continue;   /* it reads its producer's */
+        const size_t kd = (size_t)c->kvh[li] * c->hd[li];
+        /* a sliding layer's ring: the window and a prefill block past it, so a block's rows go in
+         * before any is read and every key its rows see is still there */
+        l->rows = c->global[li] ? ctx : (c->window + m->chunk < ctx ? c->window + m->chunk : ctx);
+        l->K = xmalloc((size_t)l->rows * kd * sizeof(float), "K cache");
+        l->V = xmalloc((size_t)l->rows * kd * sizeof(float), "V cache");
+        l->ring_pos = xmalloc((size_t)l->rows * sizeof(int), "ring positions");
+        for (int r = 0; r < l->rows; r++) l->ring_pos[r] = -1;
+    }
+}
+
+static void model_reset(Model *m) {
+    for (int li = 0; li < m->c.n_layers; li++)
+        if (m->L[li].ring_pos) for (int r = 0; r < m->L[li].rows; r++) m->L[li].ring_pos[r] = -1;
+    m->pos = 0;
+}
+
+/* the text model's prefix: Gemma4ForCausalLM's "model.", the multimodal release's
+ * "model.language_model." */
+static void find_prefix(Model *m) {
+    static const char *const prefixes[] = {"model.language_model.", "model.", "language_model.model.", ""};
+    char name[256];
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(*prefixes); i++) {
+        snprintf(name, sizeof(name), "%sembed_tokens.weight", prefixes[i]);
+        if (st_find(&m->S, name)) { snprintf(m->c.prefix, sizeof(m->c.prefix), "%s", prefixes[i]); return; }
+    }
+    fprintf(stderr, "[gemma4] no embed_tokens.weight under any known prefix -- is this a Gemma 4 checkpoint?\n");
+    exit(1);
+}
+
+static void model_load(Model *m, const char *dir) {
+    Cfg *c = &m->c;
+    load_cfg(c, dir);
+    st_init_multi(&m->S, dir, getenv("GEMMA4_DIRS"));
+    g_dense_bits = env_int("GEMMA4_DENSE_BITS", 0);
+    if (g_dense_bits != 0 && g_dense_bits != 8 && g_dense_bits != 32) {
+        fprintf(stderr, "[gemma4] GEMMA4_DENSE_BITS must be 0 (as the checkpoint has them), 8 or 32\n"); exit(1);
+    }
+    find_prefix(m);
+    const int H = c->hidden, L = c->n_layers, P = c->ple;
+    char nm[512];
+#define TNAME(fmt, ...) (snprintf(nm, sizeof(nm), "%s" fmt, c->prefix, __VA_ARGS__), nm)
+    rowtab_open(&m->embed, &m->S, TNAME("%s", "embed_tokens.weight"), c->vocab, H);
+    /* the scales as transformers holds them: Python floats rounded to float32 */
+    m->embed_scale = (float)sqrt((double)H);
+    m->router_root = (float)(1.0 / sqrt((double)H));
+    m->norm = load_vec(&m->S, TNAME("%s", "norm.weight"), H);
+    {   /* the head: lm_head.weight, or the embedding (tied) */
+        char head[512];
+        snprintf(head, sizeof(head), "lm_head.weight");
+        if (!c->tied && st_find(&m->S, head)) dw_load(&m->head, &m->S, head, c->vocab, H);
+        else {
+            if (!c->tied) fprintf(stderr, "[gemma4] tie_word_embeddings false but no lm_head.weight: the embedding as the head\n");
+            dw_load(&m->head, &m->S, TNAME("%s", "embed_tokens.weight"), c->vocab, H);
+        }
+    }
+    if (P) {
+        rowtab_open(&m->ple_tab, &m->S, TNAME("%s", "embed_tokens_per_layer.weight"), c->ple_vocab, (int64_t)L * P);
+        dw_load(&m->ple_model_proj, &m->S, TNAME("%s", "per_layer_model_projection.weight"), L * P, H);
+        m->ple_norm = load_vec(&m->S, TNAME("%s", "per_layer_projection_norm.weight"), P);
+        m->ple_scale = (float)sqrt((double)P);
+        m->ple_proj_scale = (float)(1.0 / sqrt((double)H));
+    }
+    for (int li = 0; li < L; li++) {
+        Layer *l = &m->L[li];
+        const int hd = c->hd[li], kvh = c->kvh[li], own = c->src[li] == li;
+#define LNAME(fmt) TNAME("layers.%d." fmt, li)
+        l->ln_in = load_vec(&m->S, LNAME("input_layernorm.weight"), H);
+        l->ln_post_attn = load_vec(&m->S, LNAME("post_attention_layernorm.weight"), H);
+        l->ln_pre_ffn = load_vec(&m->S, LNAME("pre_feedforward_layernorm.weight"), H);
+        l->ln_post_ffn = load_vec(&m->S, LNAME("post_feedforward_layernorm.weight"), H);
+        {
+            float *s = load_vec(&m->S, LNAME("layer_scalar"), 1);
+            l->scalar = s[0]; free(s);
+        }
+        dw_load(&l->q, &m->S, LNAME("self_attn.q_proj.weight"), c->heads * hd, H);
+        l->qn = load_vec(&m->S, LNAME("self_attn.q_norm.weight"), hd);
+        if (own) {
+            dw_load(&l->k, &m->S, LNAME("self_attn.k_proj.weight"), kvh * hd, H);
+            if (!c->k_eq_v[li]) dw_load(&l->v, &m->S, LNAME("self_attn.v_proj.weight"), kvh * hd, H);
+            l->kn = load_vec(&m->S, LNAME("self_attn.k_norm.weight"), hd);
+        }
+        dw_load(&l->o, &m->S, LNAME("self_attn.o_proj.weight"), H, c->heads * hd);
+        dw_load(&l->gate, &m->S, LNAME("mlp.gate_proj.weight"), c->ffn[li], H);
+        dw_load(&l->up, &m->S, LNAME("mlp.up_proj.weight"), c->ffn[li], H);
+        dw_load(&l->down, &m->S, LNAME("mlp.down_proj.weight"), H, c->ffn[li]);
+        if (c->moe) {
+            const int E = c->n_experts, I = c->moe_inter;
+            l->router = load_vec(&m->S, LNAME("router.proj.weight"), E * H);
+            l->rscale = load_vec(&m->S, LNAME("router.scale"), H);
+            l->pes = load_vec(&m->S, LNAME("router.per_expert_scale"), E);
+            l->ln_pre_ffn2 = load_vec(&m->S, LNAME("pre_feedforward_layernorm_2.weight"), H);
+            l->ln_post_ffn1 = load_vec(&m->S, LNAME("post_feedforward_layernorm_1.weight"), H);
+            l->ln_post_ffn2 = load_vec(&m->S, LNAME("post_feedforward_layernorm_2.weight"), H);
+            l->egu = xcalloc((size_t)E, sizeof(DW), "experts");
+            l->edown = xcalloc((size_t)E, sizeof(DW), "experts");
+            char gu[512], dn[512];
+            snprintf(gu, sizeof(gu), "%s", LNAME("experts.gate_up_proj"));
+            snprintf(dn, sizeof(dn), "%s", LNAME("experts.down_proj"));
+            int64_t sgu[3] = {E, 2 * I, H}, sdn[3] = {E, H, I};
+            need_shape(&m->S, gu, 3, sgu);
+            need_shape(&m->S, dn, 3, sdn);
+            for (int e = 0; e < E; e++) {
+                dw_load_at(&l->egu[e], &m->S, gu, (int64_t)e * 2 * I * H, 2 * I, H);
+                dw_load_at(&l->edown[e], &m->S, dn, (int64_t)e * H * I, H, I);
+            }
+        }
+        if (P) {
+            dw_load(&l->ple_gate, &m->S, LNAME("per_layer_input_gate.weight"), P, H);
+            dw_load(&l->ple_proj, &m->S, LNAME("per_layer_projection.weight"), H, P);
+            l->ln_ple = load_vec(&m->S, LNAME("post_per_layer_input_norm.weight"), H);
+        }
+#undef LNAME
+    }
+#undef TNAME
+    rope_tables(m);
+}
+
+/* ------------------------------------------------------------ the forward ---- */
+
+/* The attention of layer li for n rows at positions p0..: xn the normed input [n, H], out the
+ * o projection's output [n, H]. */
+static void attention(Model *m, int li, const float *xn, int n, int p0, float *out) {
+    const Cfg *c = &m->c;
+    Layer *l = &m->L[li];
+    const int nh = c->heads, hd = c->hd[li], kvh = c->kvh[li], qd = nh * hd, kd = kvh * hd;
+    const int own = c->src[li] == li, glob = c->global[li];
+    Layer *kvl = &m->L[c->src[li]];
+    const float *inv = glob ? m->inv_full : m->inv_swa;
+    float *q = xmalloc((size_t)n * qd * sizeof(float), "q");
+    dw_matmul(q, xn, n, &l->q);
+    #pragma omp parallel for schedule(static)
+    for (int t = 0; t < n; t++)
+        for (int h = 0; h < nh; h++) {
+            float *qh = q + (size_t)t * qd + (size_t)h * hd;
+            rmsnorm(qh, qh, l->qn, hd, c->eps);
+            rope_head(qh, hd, inv, p0 + t);
+        }
+    if (own) {   /* this block's keys and values into the cache, before any row reads them */
+        float *k = xmalloc((size_t)n * kd * sizeof(float), "k");
+        float *v = l->v.w ? xmalloc((size_t)n * kd * sizeof(float), "v") : NULL;
+        dw_matmul(k, xn, n, &l->k);
+        if (v) dw_matmul(v, xn, n, &l->v);
+        #pragma omp parallel for schedule(static)
+        for (int t = 0; t < n; t++) {
+            const int p = p0 + t, slot = p % l->rows;
+            float *Kr = l->K + (size_t)slot * kd, *Vr = l->V + (size_t)slot * kd;
+            const float *kt = k + (size_t)t * kd, *vt = v ? v + (size_t)t * kd : kt;   /* k_eq_v: the keys' projection */
+            for (int h = 0; h < kvh; h++) {
+                rmsnorm(Vr + (size_t)h * hd, vt + (size_t)h * hd, NULL, hd, c->eps);
+                rmsnorm(Kr + (size_t)h * hd, kt + (size_t)h * hd, l->kn, hd, c->eps);
+                rope_head(Kr + (size_t)h * hd, hd, inv, p);
+            }
+            l->ring_pos[slot] = p;
+        }
+        free(k); free(v);
+    }
+    const int rows = kvl->rows, window = glob ? 0 : c->window, group = nh / kvh;
+    float *ctxv = xmalloc((size_t)n * qd * sizeof(float), "attention output");
+    #pragma omp parallel
+    {
+        float *score = xmalloc((size_t)(window ? window : p0 + n) * sizeof(float), "scores");
+        #pragma omp for collapse(2) schedule(static)
+        for (int t = 0; t < n; t++)
+            for (int h = 0; h < nh; h++) {
+                const int p = p0 + t, kh = h / group;
+                const int first = window && p - (window - 1) > 0 ? p - (window - 1) : 0;
+                const float *qh = q + (size_t)t * qd + (size_t)h * hd;
+                float best = -INFINITY;
+                for (int j = first; j <= p; j++) {
+                    const int slot = j % rows;
+                    if (kvl->ring_pos[slot] != j) { fprintf(stderr, "[gemma4] layer %d lost position %d\n", li, j); exit(1); }
+                    const float *kr = kvl->K + (size_t)slot * kd + (size_t)kh * hd;
+                    float s = 0;
+                    for (int i = 0; i < hd; i++) s += qh[i] * kr[i];   /* scaled by 1 */
+                    score[j - first] = s;
+                    if (s > best) best = s;
+                }
+                float den = 0;
+                for (int j = first; j <= p; j++) { score[j - first] = expf(score[j - first] - best); den += score[j - first]; }
+                float *o = ctxv + (size_t)t * qd + (size_t)h * hd;
+                for (int i = 0; i < hd; i++) o[i] = 0;
+                for (int j = first; j <= p; j++) {
+                    const float w = score[j - first] / den;
+                    const float *vr = kvl->V + (size_t)(j % rows) * kd + (size_t)kh * hd;
+                    for (int i = 0; i < hd; i++) o[i] += w * vr[i];
+                }
+            }
+        free(score);
+    }
+    dw_matmul(out, ctxv, n, &l->o);
+    free(ctxv); free(q);
+}
+
+/* down(gelu(gate x) * up x) over n rows */
+static void mlp(const DW *gate, const DW *up, const DW *down, const float *xn, int n, float *out) {
+    const int F = gate->O;
+    float *g = xmalloc((size_t)n * F * sizeof(float), "mlp gate");
+    float *u = xmalloc((size_t)n * F * sizeof(float), "mlp up");
+    dw_matmul(g, xn, n, gate);
+    dw_matmul(u, xn, n, up);
+    #pragma omp parallel for schedule(static)
+    for (int64_t i = 0; i < (int64_t)n * F; i++) g[i] = gelu_tanh(g[i]) * u[i];
+    dw_matmul(out, g, n, down);
+    free(g); free(u);
+}
+
+/* The routed experts of layer li over n rows: resid the attention's residual (what the router
+ * reads), x2 the experts' normed input; out [n, H] */
+static void moe(Model *m, int li, const float *resid, const float *x2, int n, float *out) {
+    const Cfg *c = &m->c;
+    Layer *l = &m->L[li];
+    const int H = c->hidden, E = c->n_experts, K = c->topk, I = c->moe_inter;
+    int *sel = xmalloc((size_t)n * K * sizeof(int), "routing");
+    float *wt = xmalloc((size_t)n * K * sizeof(float), "routing");
+    #pragma omp parallel for schedule(static)
+    for (int t = 0; t < n; t++) {
+        float *xr = xmalloc((size_t)H * sizeof(float), "router input");
+        float *pr = xmalloc((size_t)E * sizeof(float), "router probs");
+        rmsnorm(xr, resid + (size_t)t * H, NULL, H, c->eps);
+        for (int i = 0; i < H; i++) xr[i] = xr[i] * l->rscale[i] * m->router_root;
+        float mx = -INFINITY;
+        for (int e = 0; e < E; e++) {
+            const float *w = l->router + (size_t)e * H;
+            float s = 0;
+            for (int i = 0; i < H; i++) s += xr[i] * w[i];
+            pr[e] = s;
+            if (s > mx) mx = s;
+        }
+        float den = 0;
+        for (int e = 0; e < E; e++) { pr[e] = expf(pr[e] - mx); den += pr[e]; }
+        for (int e = 0; e < E; e++) pr[e] /= den;
+        /* the top-k, largest first, renormalised, times the scale of each */
+        float sum = 0;
+        for (int k = 0; k < K; k++) {
+            int b = -1;
+            for (int e = 0; e < E; e++) {
+                int taken = 0;
+                for (int j = 0; j < k; j++) taken |= sel[(size_t)t * K + j] == e;
+                if (!taken && (b < 0 || pr[e] > pr[b])) b = e;
+            }
+            sel[(size_t)t * K + k] = b; wt[(size_t)t * K + k] = pr[b]; sum += pr[b];
+        }
+        for (int k = 0; k < K; k++) wt[(size_t)t * K + k] = wt[(size_t)t * K + k] / sum * l->pes[sel[(size_t)t * K + k]];
+        free(xr); free(pr);
+    }
+    memset(out, 0, (size_t)n * H * sizeof(float));
+    float *gu = xmalloc((size_t)2 * I * sizeof(float), "expert gate|up");
+    float *y = xmalloc((size_t)H * sizeof(float), "expert out");
+    for (int t = 0; t < n; t++)
+        for (int k = 0; k < K; k++) {
+            const int e = sel[(size_t)t * K + k];
+            dw_matmul(gu, x2 + (size_t)t * H, 1, &l->egu[e]);
+            for (int i = 0; i < I; i++) gu[i] = gelu_tanh(gu[i]) * gu[I + i];
+            dw_matmul(y, gu, 1, &l->edown[e]);
+            float *o = out + (size_t)t * H;
+            const float w = wt[(size_t)t * K + k];
+            for (int i = 0; i < H; i++) o[i] += y[i] * w;
+        }
+    free(gu); free(y); free(sel); free(wt);
+}
+
+/* The per-layer inputs of n tokens: [n, L, P] */
+static void ple_inputs(Model *m, const int *ids, const float *emb, int n, float *pli) {
+    const Cfg *c = &m->c;
+    const int L = c->n_layers, P = c->ple, LP = L * P;
+    dw_matmul(pli, emb, n, &m->ple_model_proj);
+    float *row = xmalloc((size_t)LP * sizeof(float), "per-layer row");
+    for (int t = 0; t < n; t++) {
+        float *x = pli + (size_t)t * LP;
+        for (int i = 0; i < LP; i++) x[i] *= m->ple_proj_scale;
+        for (int li = 0; li < L; li++) rmsnorm(x + (size_t)li * P, x + (size_t)li * P, m->ple_norm, P, c->eps);
+        if (ids[t] < 0 || ids[t] >= c->ple_vocab) { fprintf(stderr, "[gemma4] token %d outside the per-layer table\n", ids[t]); exit(1); }
+        rowtab_read(&m->ple_tab, ids[t], row);
+        const float s2 = (float)(1.0 / sqrt(2.0));
+        for (int i = 0; i < LP; i++) x[i] = (x[i] + row[i] * m->ple_scale) * s2;
+    }
+    free(row);
+}
+
+/* One block of n tokens (n <= chunk) at m->pos. logits: NULL, or [n, V] when all_rows, else [V]
+ * for the last row. */
+static void forward(Model *m, const int *ids, int n, float *logits, int all_rows) {
+    const Cfg *c = &m->c;
+    const int H = c->hidden, L = c->n_layers, P = c->ple;
+    if (n > m->chunk) { fprintf(stderr, "[gemma4] a block of %d rows past the chunk %d\n", n, m->chunk); exit(1); }
+    if (m->pos + n > m->ctx) { fprintf(stderr, "[gemma4] context full (%d + %d > %d)\n", m->pos, n, m->ctx); exit(1); }
+    float *h = xcalloc((size_t)n * H, sizeof(float), "residual");
+    float *xn = xmalloc((size_t)n * H * sizeof(float), "normed");
+    float *a = xmalloc((size_t)n * H * sizeof(float), "branch");
+    float *b = xmalloc((size_t)n * H * sizeof(float), "branch");
+    float *pli = P ? xmalloc((size_t)n * L * P * sizeof(float), "per-layer inputs") : NULL;
+    float *pg = P ? xmalloc((size_t)n * P * sizeof(float), "per-layer gate") : NULL;
+    for (int t = 0; t < n; t++) {
+        if (ids[t] < 0 || ids[t] >= c->vocab) { fprintf(stderr, "[gemma4] token id %d out of range\n", ids[t]); exit(1); }
+        rowtab_read(&m->embed, ids[t], h + (size_t)t * H);
+        for (int i = 0; i < H; i++) h[(size_t)t * H + i] *= m->embed_scale;
+    }
+    if (P) ple_inputs(m, ids, h, n, pli);
+    for (int li = 0; li < L; li++) {
+        Layer *l = &m->L[li];
+        for (int t = 0; t < n; t++) rmsnorm(xn + (size_t)t * H, h + (size_t)t * H, l->ln_in, H, c->eps);
+        attention(m, li, xn, n, m->pos, a);
+        for (int t = 0; t < n; t++) {
+            rmsnorm(a + (size_t)t * H, a + (size_t)t * H, l->ln_post_attn, H, c->eps);
+            for (int i = 0; i < H; i++) h[(size_t)t * H + i] += a[(size_t)t * H + i];
+        }
+        for (int t = 0; t < n; t++) rmsnorm(xn + (size_t)t * H, h + (size_t)t * H, l->ln_pre_ffn, H, c->eps);
+        mlp(&l->gate, &l->up, &l->down, xn, n, a);
+        if (c->moe) {
+            for (int t = 0; t < n; t++) {
+                rmsnorm(a + (size_t)t * H, a + (size_t)t * H, l->ln_post_ffn1, H, c->eps);
+                rmsnorm(xn + (size_t)t * H, h + (size_t)t * H, l->ln_pre_ffn2, H, c->eps);
+            }
+            moe(m, li, h, xn, n, b);
+            for (int t = 0; t < n; t++) {
+                rmsnorm(b + (size_t)t * H, b + (size_t)t * H, l->ln_post_ffn2, H, c->eps);
+                for (int i = 0; i < H; i++) a[(size_t)t * H + i] += b[(size_t)t * H + i];
+            }
+        }
+        for (int t = 0; t < n; t++) {
+            rmsnorm(a + (size_t)t * H, a + (size_t)t * H, l->ln_post_ffn, H, c->eps);
+            for (int i = 0; i < H; i++) h[(size_t)t * H + i] += a[(size_t)t * H + i];
+        }
+        if (P) {   /* the per-layer input gated into the residual */
+            dw_matmul(pg, h, n, &l->ple_gate);
+            for (int t = 0; t < n; t++) {
+                const float *in = pli + ((size_t)t * L + li) * P;
+                float *g = pg + (size_t)t * P;
+                for (int i = 0; i < P; i++) g[i] = gelu_tanh(g[i]) * in[i];
+            }
+            dw_matmul(a, pg, n, &l->ple_proj);
+            for (int t = 0; t < n; t++) {
+                rmsnorm(a + (size_t)t * H, a + (size_t)t * H, l->ln_ple, H, c->eps);
+                for (int i = 0; i < H; i++) h[(size_t)t * H + i] += a[(size_t)t * H + i];
+            }
+        }
+        for (int64_t i = 0; i < (int64_t)n * H; i++) h[i] *= l->scalar;
+    }
+    if (logits) {
+        const int from = all_rows ? 0 : n - 1, rows = n - from;
+        for (int t = from; t < n; t++) rmsnorm(xn + (size_t)(t - from) * H, h + (size_t)t * H, m->norm, H, c->eps);
+        dw_matmul(logits, xn, rows, &m->head);
+        if (c->softcap > 0) {
+            const float cap = c->softcap;
+            for (int64_t i = 0; i < (int64_t)rows * c->vocab; i++) logits[i] = tanhf(logits[i] / cap) * cap;
+        }
+    }
+    m->pos += n;
+    free(h); free(xn); free(a); free(b); free(pli); free(pg);
+}
+
+/* A prompt in blocks of m->chunk rows: the last row's logits, or every row's into all_logits */
+static void prefill(Model *m, const int *ids, int n, float *logits, float *all_logits) {
+    const int V = m->c.vocab;
+    for (int b = 0; b < n; b += m->chunk) {
+        const int nb = n - b < m->chunk ? n - b : m->chunk;
+        if (all_logits) forward(m, ids + b, nb, all_logits + (size_t)b * V, 1);
+        else forward(m, ids + b, nb, b + nb == n ? logits : NULL, 0);
+    }
+    if (all_logits && logits) memcpy(logits, all_logits + (size_t)(n - 1) * V, (size_t)V * sizeof(float));
+}
+
+static int argmax(const float *x, int n) {
+    int b = 0;
+    for (int i = 1; i < n; i++) if (x[i] > x[b]) b = i;
+    return b;
+}
+
+static int sample(const float *logits, int vocab, float temperature) {
+    if (!(temperature > 0)) return argmax(logits, vocab);
+    double mx = logits[argmax(logits, vocab)], sum = 0;
+    for (int i = 0; i < vocab; i++) sum += exp((logits[i] - mx) / temperature);
+    double r = (double)rand() / ((double)RAND_MAX + 1.0) * sum;
+    for (int i = 0; i < vocab; i++) { r -= exp((logits[i] - mx) / temperature); if (r <= 0) return i; }
+    return vocab - 1;
+}
+
+/* ------------------------------------------------------------------- main ---- */
+
+static int parse_ids(const char *text, int *out, int cap) {
+    int n = 0;
+    const char *p = text;
+    while (*p && n < cap) {
+        while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\n') p++;
+        if (!*p) break;
+        char *end;
+        long v = strtol(p, &end, 10);
+        if (end == p) break;
+        out[n++] = (int)v;
+        p = end;
+    }
+    return n;
+}
+static int is_dir(const char *path) {
+    struct stat sb;
+    return stat(path, &sb) == 0 && S_ISDIR(sb.st_mode);
+}
+
+int main(int argc, char **argv) {
+    coli_omp_tune_threads("gemma4");
+    const char *dir = getenv("SNAP");
+    const char *ids_text = NULL, *prompt = NULL;
+    int ngen = 32;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--ids") && i + 1 < argc) ids_text = argv[++i];
+        else if (!strcmp(argv[i], "--prompt") && i + 1 < argc) prompt = argv[++i];
+        else if (!strcmp(argv[i], "--ngen") && i + 1 < argc) ngen = coli_arg_int(argv[++i], "--ngen");
+        else if (is_dir(argv[i])) dir = argv[i];
+        else { fprintf(stderr, "[gemma4] unknown argument %s\n", argv[i]); return 2; }
+    }
+    if (!dir) {
+        fprintf(stderr, "usage: %s <model dir> [--ids \"1 2 3\" | --prompt TEXT] [--ngen N]\n", argv[0]);
+        return 2;
+    }
+    Model *m = xcalloc(1, sizeof(Model), "model");
+    double t0 = now_s();
+    model_load(m, dir);
+    Cfg *c = &m->c;
+    m->chunk = env_int("GEMMA4_CHUNK", 256);
+    if (m->chunk < 1) m->chunk = 1;
+    int ctx = env_int("GEMMA4_CTX", 8192);
+    if (ctx > c->max_positions) ctx = c->max_positions;
+    if (ctx < 2) ctx = 2;
+    kv_alloc(m, ctx);
+    model_reset(m);
+    int glob = 0, shared = 0;
+    for (int i = 0; i < c->n_layers; i++) { glob += c->global[i]; shared += c->src[i] != i; }
+    fprintf(stderr, "[gemma4] %d layers (%d sliding window %d, %d global), %d KV-shared, %s%s, dense %s, ctx %d, "
+                    "prefix \"%s\" -- loaded in %.2fs\n",
+            c->n_layers, c->n_layers - glob, c->window, glob, shared,
+            c->moe ? "MoE" : "dense", c->ple ? " + per-layer embeddings" : "",
+            g_dense_bits == 0 ? "as stored" : g_dense_bits == 8 ? "int8" : "f32", m->ctx, c->prefix, now_s() - t0);
+
+    char tok_path[4096];
+    snprintf(tok_path, sizeof(tok_path), "%s/tokenizer.json", dir);
+    const int have_tok = access(tok_path, R_OK) == 0;
+    Tok tokenizer;
+    if (have_tok) tok_load(&tokenizer, tok_path);
+    const char *seed = getenv("SEED");
+    srand(seed ? (unsigned)strtoul(seed, NULL, 10) : (unsigned)time(NULL));
+
+    int *ids = xmalloc(((size_t)m->ctx + 1) * sizeof(int), "ids");
+    int n = 0;
+    if (ids_text) n = parse_ids(ids_text, ids, m->ctx);
+    else if (prompt && have_tok) n = tok_encode(&tokenizer, prompt, (int)strlen(prompt), ids, m->ctx);
+    else { fprintf(stderr, "[gemma4] give --ids, or --prompt with a tokenizer.json in the model dir\n"); return 2; }
+    if (n < 1) { fprintf(stderr, "[gemma4] empty prompt\n"); return 2; }
+    if (n + ngen > m->ctx) { fprintf(stderr, "[gemma4] prompt + ngen exceed the context %d\n", m->ctx); return 2; }
+    float *logits = xmalloc((size_t)c->vocab * sizeof(float), "logits");
+    const char *dump = getenv("GEMMA4_LOGITS");
+    float *all = dump ? xmalloc((size_t)n * c->vocab * sizeof(float), "all logits") : NULL;
+    double tp = now_s();
+    prefill(m, ids, n, logits, all);
+    double prefill_s = now_s() - tp;
+    if (dump) {
+        FILE *f = fopen(dump, "wb");
+        if (!f || fwrite(all, sizeof(float), (size_t)n * c->vocab, f) != (size_t)n * c->vocab) {
+            fprintf(stderr, "[gemma4] cannot write %s\n", dump); return 1;
+        }
+        fclose(f);
+    }
+    float temperature = getenv("COLI_TEMP") ? (float)atof(getenv("COLI_TEMP")) : 0.0f;
+    int eos[8], n_eos = coli_load_stop_ids(dir, eos, 8, NULL);
+    double td = now_s();
+    int produced = 0;
+    char piece[512];
+    for (int g = 0; g < ngen; g++) {
+        const int token = sample(logits, c->vocab, temperature);
+        int stop = 0;
+        for (int i = 0; i < n_eos; i++) stop |= token == eos[i];
+        if (have_tok && !ids_text) {
+            int w = tok_decode(&tokenizer, &token, 1, piece, (int)sizeof(piece));
+            fwrite(piece, 1, (size_t)(w > 0 ? w : 0), stdout);
+        } else printf("%d ", token);
+        fflush(stdout);
+        produced++;
+        if (stop && have_tok && !ids_text) break;
+        if (g + 1 < ngen) forward(m, &token, 1, logits, 0);
+    }
+    printf("\n");
+    fflush(stdout);
+    double decode_s = now_s() - td;
+    fprintf(stderr, "[gemma4] prefill %d tokens %.2fs (%.1f tok/s), decode %d tokens %.2fs (%.2f tok/s), rss %.2f GB\n",
+            n, prefill_s, prefill_s > 0 ? n / prefill_s : 0.0, produced, decode_s,
+            decode_s > 0 ? produced / decode_s : 0.0, rss_gb());
+    return 0;
+}
