@@ -49,6 +49,16 @@
  *   SERVE=1            the gateway's protocol on stdin/stdout (coli serve), CTX the context
  *   GEMMA4_RING_SPARE  rows a sliding layer keeps past window + chunk (512): how far back into the
  *                      previous turn a served prompt can diverge and still reuse the state
+ *   GEMMA4_ROWS16      0: a GGUF's matrices as the file has them; by default interleaved by 16 rows
+ *                      where the type has that form and the build its kernels (x86-64 with AVX2):
+ *                      the prompt's logits bit for bit the file rows', decode about twice as fast
+ *   GEMMA4_PROFILE     1: where a prompt's time goes, on stderr after each prompt
+ *   Served (SERVE=1), a line a request on stderr: the prompt's tokens, how many came from the
+ *   previous request's state, the times to read it and to generate (counts and times, no text).
+ *
+ * MedGemma 2 E4B (Unsloth's UD-Q4_K_XL) on a 4-core Xeon at 2.1 GHz: a 1,394-token prompt (goose's
+ * instructions and tools) read at 52 tok/s, llama.cpp's speed there; decode 8 tok/s (llama.cpp 4.7).
+ * Perplexity on an Italian clinical text 8.80 (llama.cpp 8.80).
  *
  * MedGemma 2 26B-A4B (Unsloth's UD-Q4_K_XL, 17 GB, 14.4 GB of it routed experts) on a 4-core Xeon
  * with the experts read from the file (GEMMA4_EXPERT_DROP=1, cold): 16 experts a layer, 4.3 GB of
@@ -76,6 +86,7 @@
 #include "st.h"
 #include "quant.h"
 #include "ggml_quants.h"
+#include "ggml_view.h"
 #include "omp_tune.h"
 #include "tok.h"
 #include "stop_ids.h"
@@ -313,29 +324,83 @@ typedef struct {
 } DW;
 static int g_dense_bits = 0;
 
-static void matmul_bf16(float *y, const float *x, const uint16_t *W, int S, int I, int O) {
-    #pragma omp parallel for schedule(static)
-    for (int o = 0; o < O; o++) {
-        const uint16_t *w = W + (int64_t)o * I;
-        for (int s = 0; s < S; s++) {
-            const float *xs = x + (int64_t)s * I;
-            float a = 0; int i = 0;
-#ifdef __AVX2__
-            __m256 acc = _mm256_setzero_ps();
-            for (; i + 8 <= I; i += 8)
-                acc = _mm256_fmadd_ps(_mm256_loadu_ps(xs + i), bf16_decode8(w + i), acc);
-            a = hsum256(acc);
-#endif
-            for (; i < I; i++) a += xs[i] * bf16_to_f32(w[i]);
-            y[(int64_t)s * O + o] = a;
+/* GEMMA4_PROFILE=1: where a prompt's time goes, printed at the end (stderr) */
+enum { PF_PROJ, PF_MLP, PF_PLE, PF_HEAD, PF_MOE, PF_ATTN, PF_ALL, PF_N };
+static const char *const PF_NAME[PF_N] = { "attention projections", "MLP", "per-layer inputs", "head",
+                                           "experts", "attention (scores, values)", "all" };
+static double g_pf[PF_N + 1];   /* the last: time already counted by a caller */
+static int g_pf_on = -1, g_pf_cat = PF_PROJ;
+static int pf_on(void) { if (g_pf_on < 0) { const char *e = getenv("GEMMA4_PROFILE"); g_pf_on = e && *e && *e != '0'; } return g_pf_on; }
+static void pf_report(void) {
+    if (!pf_on() || g_pf[PF_ALL] <= 0) return;
+    double known = 0;
+    for (int i = 0; i < PF_ALL; i++) known += g_pf[i];
+    for (int i = 0; i < PF_ALL; i++)
+        fprintf(stderr, "[profile] %-28s %7.2f s  %5.1f%%\n", PF_NAME[i], g_pf[i], 100 * g_pf[i] / g_pf[PF_ALL]);
+    fprintf(stderr, "[profile] %-28s %7.2f s  %5.1f%%\n", "the rest (norms, rope, ...)", g_pf[PF_ALL] - known,
+            100 * (g_pf[PF_ALL] - known) / g_pf[PF_ALL]);
+    fprintf(stderr, "[profile] %-28s %7.2f s\n", "all", g_pf[PF_ALL]);
+}
+
+/* Four queries against one key row: dot_f32_lanes' lanes and halving tree for each, so the same
+ * bits as four calls to it (as matmul_f32.h's dot_f32_lanes_x2 for two). */
+static inline void dot4_lanes(float out[4], const float *x0, const float *x1, const float *x2, const float *x3,
+                              const float *w, int I) {
+    float a0[MATMUL_F32_LANES] = {0}, a1[MATMUL_F32_LANES] = {0}, a2[MATMUL_F32_LANES] = {0}, a3[MATMUL_F32_LANES] = {0};
+    int i = 0;
+    for (; i + MATMUL_F32_LANES <= I; i += MATMUL_F32_LANES)
+        for (int j = 0; j < MATMUL_F32_LANES; j++) {
+            const float wv = w[i + j];
+            a0[j] = MATMUL_F32_MADD(a0[j], x0[i + j], wv);
+            a1[j] = MATMUL_F32_MADD(a1[j], x1[i + j], wv);
+            a2[j] = MATMUL_F32_MADD(a2[j], x2[i + j], wv);
+            a3[j] = MATMUL_F32_MADD(a3[j], x3[i + j], wv);
         }
+    for (int j = 0; i + j < I; j++) {
+        const float wv = w[i + j];
+        a0[j] = MATMUL_F32_MADD(a0[j], x0[i + j], wv);
+        a1[j] = MATMUL_F32_MADD(a1[j], x1[i + j], wv);
+        a2[j] = MATMUL_F32_MADD(a2[j], x2[i + j], wv);
+        a3[j] = MATMUL_F32_MADD(a3[j], x3[i + j], wv);
+    }
+    for (int h = MATMUL_F32_LANES / 2; h > 0; h >>= 1)
+        for (int j = 0; j < h; j++) { a0[j] += a0[j + h]; a1[j] += a1[j + h]; a2[j] += a2[j + h]; a3[j] += a3[j + h]; }
+    out[0] = a0[0]; out[1] = a1[0]; out[2] = a2[0]; out[3] = a3[0];
+}
+
+/* y[s*O + o] = W[o,:] . x[s,:] on float or BF16 rows (widened, exact). Blocks of MR_SB activation
+ * rows stay in cache while every weight row passes once a block; each dot is dot_f32_lanes'
+ * (dot4_lanes gives its bits), so a row's result does not depend on S or the block. */
+static void matmul_rows(float *y, const float *x, const void *W, int bf16, int S, int I, int O) {
+    enum { MR_SB = 32 };
+    #pragma omp parallel
+    {
+        float *wf = bf16 ? xmalloc((size_t)I * sizeof(float), "widened row") : NULL;
+        for (int s0 = 0; s0 < S; s0 += MR_SB) {
+            const int s1 = s0 + MR_SB < S ? s0 + MR_SB : S;
+            #pragma omp for schedule(static)
+            for (int o = 0; o < O; o++) {
+                const float *w;
+                if (bf16) { bf16_to_f32_bulk((const uint16_t *)W + (int64_t)o * I, wf, I); w = wf; }
+                else w = (const float *)W + (int64_t)o * I;
+                int s = s0;
+                for (; s + 4 <= s1; s += 4) {
+                    float r[4];
+                    dot4_lanes(r, x + (int64_t)s * I, x + (int64_t)(s + 1) * I, x + (int64_t)(s + 2) * I,
+                               x + (int64_t)(s + 3) * I, w, I);
+                    for (int e = 0; e < 4; e++) y[(int64_t)(s + e) * O + o] = r[e];
+                }
+                for (; s < s1; s++) y[(int64_t)s * O + o] = dot_f32_lanes(x + (int64_t)s * I, w, I);
+            }
+        }
+        free(wf);
     }
 }
 
-static void dw_matmul(float *y, const float *x, int S, const DW *d) {
+static void dw_matmul_raw(float *y, const float *x, int S, const DW *d) {
     switch (d->fmt) {
-    case DW_F32:  matmul(y, x, (const float *)d->w, S, d->I, d->O); break;
-    case DW_BF16: matmul_bf16(y, x, (const uint16_t *)d->w, S, d->I, d->O); break;
+    case DW_F32:  matmul_rows(y, x, d->w, 0, S, d->I, d->O); break;
+    case DW_BF16: matmul_rows(y, x, d->w, 1, S, d->I, d->O); break;
     case DW_I8:   matmul_q(y, x, (const int8_t *)d->w, d->s, S, d->I, d->O); break;
     case DW_GQ:
         if (gq_matmul(y, x, (const uint8_t *)d->w, d->gqt, S, d->I, d->O) < 0) {
@@ -343,6 +408,13 @@ static void dw_matmul(float *y, const float *x, int S, const DW *d) {
         }
         break;
     }
+}
+
+static void dw_matmul(float *y, const float *x, int S, const DW *d) {
+    if (!pf_on()) { dw_matmul_raw(y, x, S, d); return; }
+    const double t0 = compat_now_s();
+    dw_matmul_raw(y, x, S, d);
+    g_pf[g_pf_cat] += compat_now_s() - t0;
 }
 
 static void dw_free(DW *d) { free(d->w); free(d->s); memset(d, 0, sizeof(*d)); }
@@ -395,9 +467,21 @@ static void dw_load_at(DW *d, shards *S, const char *name, int64_t off, int O, i
         }
         const int64_t row0 = off / I, bytes = rb * O;
         if ((row0 + O) * rb > t->nbytes) { fprintf(stderr, "[gemma4] %s: short of blocks -- refusing\n", name); exit(1); }
-        d->fmt = DW_GQ; d->gqt = gt;
-        d->w = xmalloc((size_t)bytes, name);
-        st_pread_full(t->fd, d->w, bytes, t->off + row0 * rb, "pread blocks");
+        /* held interleaved by 16 rows where the type has that form and the build its kernels
+         * (coli_ggml_held_type; GEMMA4_ROWS16=0 keeps the file's rows): a prompt's rows then go
+         * through the R16 kernels, the same bits as the file rows' prompt kernels */
+        const int held = coli_ggml_held_type(gt, O, I, "GEMMA4_ROWS16");
+        d->fmt = DW_GQ; d->gqt = held;
+        if (held == gt) {
+            d->w = xmalloc((size_t)bytes, name);
+            st_pread_full(t->fd, d->w, bytes, t->off + row0 * rb, "pread blocks");
+        } else {
+            uint8_t *raw = xmalloc((size_t)bytes, name);
+            st_pread_full(t->fd, raw, bytes, t->off + row0 * rb, "pread blocks");
+            d->w = xmalloc((size_t)(gq_row_bytes(held, I) * O), name);
+            gq_r16_pack(held, d->w, raw, O, I);
+            free(raw);
+        }
         return;
     }
     if (t->dtype == 0 && g_dense_bits == 0) {   /* BF16 as it is */
@@ -725,6 +809,7 @@ static void attention(Model *m, int li, const float *xn, int n, int p0, float *o
     Layer *kvl = &m->L[c->src[li]];
     const float *inv = glob ? m->inv_full : m->inv_swa;
     float *q = xmalloc((size_t)n * qd * sizeof(float), "q");
+    g_pf_cat = PF_PROJ;
     dw_matmul(q, xn, n, &l->q);
     #pragma omp parallel for schedule(static)
     for (int t = 0; t < n; t++)
@@ -753,38 +838,83 @@ static void attention(Model *m, int li, const float *xn, int n, int p0, float *o
         free(k); free(v);
     }
     const int rows = kvl->rows, window = glob ? 0 : c->window, group = nh / kvh;
-    float *ctxv = xmalloc((size_t)n * qd * sizeof(float), "attention output");
+    /* every position this block reads is in the ring: checked once here, not per query and head */
+    {
+        const int jmin = window && p0 - (window - 1) > 0 ? p0 - (window - 1) : 0;
+        for (int j = jmin; j < p0 + n; j++)
+            if (kvl->ring_pos[j % rows] != j) { fprintf(stderr, "[gemma4] layer %d lost position %d\n", li, j); exit(1); }
+    }
+    float *ctxv = xcalloc((size_t)n * qd, sizeof(float), "attention output");
+    const double ta = pf_on() ? now_s() : 0;
+    /* A task: one key-value head and up to ATT_TQ consecutive queries, so the group's query heads
+     * times those queries (up to ATT_QV vectors) share every key and value row read. Each score is
+     * dot_f32_lanes' (dot4_lanes gives its bits) and each output sums its keys in order, so a
+     * query's result does not depend on the block or the tile it is in. */
+    enum { ATT_TQ = 4, ATT_QV = 64 };
+    if (group > ATT_QV) { fprintf(stderr, "[gemma4] %d query heads a key head: more than %d\n", group, ATT_QV); exit(1); }
+    const int tq = n >= 2 * ATT_TQ && group * ATT_TQ <= ATT_QV ? ATT_TQ : 1;
+    const int ntile = (n + tq - 1) / tq, nqv_max = tq * group;
+    const int span_max = (window ? window : p0 + n) + tq;
     #pragma omp parallel
     {
-        float *score = xmalloc((size_t)(window ? window : p0 + n) * sizeof(float), "scores");
-        #pragma omp for collapse(2) schedule(static)
-        for (int t = 0; t < n; t++)
-            for (int h = 0; h < nh; h++) {
-                const int p = p0 + t, kh = h / group;
-                const int first = window && p - (window - 1) > 0 ? p - (window - 1) : 0;
-                const float *qh = q + (size_t)t * qd + (size_t)h * hd;
-                float best = -INFINITY;
-                for (int j = first; j <= p; j++) {
-                    const int slot = j % rows;
-                    if (kvl->ring_pos[slot] != j) { fprintf(stderr, "[gemma4] layer %d lost position %d\n", li, j); exit(1); }
-                    const float *kr = kvl->K + (size_t)slot * kd + (size_t)kh * hd;
-                    float s = 0;
-                    for (int i = 0; i < hd; i++) s += qh[i] * kr[i];   /* scaled by 1 */
-                    score[j - first] = s;
-                    if (s > best) best = s;
+        float *score = xmalloc((size_t)nqv_max * span_max * sizeof(float), "scores");
+        const float *qv[ATT_QV]; float *ov[ATT_QV]; int lo[ATT_QV], hi[ATT_QV];
+        #pragma omp for collapse(2) schedule(dynamic, 1)
+        for (int tt = 0; tt < ntile; tt++)
+            for (int kh = 0; kh < kvh; kh++) {
+                const int t0 = tt * tq, t1 = t0 + tq < n ? t0 + tq : n;
+                int nqv = 0;
+                for (int t = t0; t < t1; t++) {
+                    const int p = p0 + t, first = window && p - (window - 1) > 0 ? p - (window - 1) : 0;
+                    for (int g = 0; g < group; g++, nqv++) {
+                        const int h = kh * group + g;
+                        qv[nqv] = q + (size_t)t * qd + (size_t)h * hd;
+                        ov[nqv] = ctxv + (size_t)t * qd + (size_t)h * hd;
+                        lo[nqv] = first; hi[nqv] = p;
+                    }
                 }
-                float den = 0;
-                for (int j = first; j <= p; j++) { score[j - first] = expf(score[j - first] - best); den += score[j - first]; }
-                float *o = ctxv + (size_t)t * qd + (size_t)h * hd;
-                for (int i = 0; i < hd; i++) o[i] = 0;
-                for (int j = first; j <= p; j++) {
-                    const float w = score[j - first] / den;
-                    const float *vr = kvl->V + (size_t)(j % rows) * kd + (size_t)kh * hd;
-                    for (int i = 0; i < hd; i++) o[i] += w * vr[i];
+                const int jlo = lo[0], jhi = hi[nqv - 1], span = jhi - jlo + 1;
+                const float *Kb = kvl->K + (size_t)kh * hd, *Vb = kvl->V + (size_t)kh * hd;
+                /* scores: every key row once for the tile's vectors that see it */
+                for (int j = jlo, slot = jlo % rows; j <= jhi; j++, slot = slot + 1 == rows ? 0 : slot + 1) {
+                    const float *kr = Kb + (size_t)slot * kd;
+                    int a = 0;
+                    while (a < nqv && !(lo[a] <= j && j <= hi[a])) a++;
+                    int b = a;
+                    while (b < nqv && lo[b] <= j && j <= hi[b]) b++;   /* [a, b): the vectors that see j */
+                    int v = a;
+                    for (; v + 4 <= b; v += 4) {
+                        float o4[4];
+                        dot4_lanes(o4, qv[v], qv[v + 1], qv[v + 2], qv[v + 3], kr, hd);
+                        for (int e = 0; e < 4; e++) score[(size_t)(v + e) * span + (j - jlo)] = o4[e];
+                    }
+                    for (; v < b; v++) score[(size_t)v * span + (j - jlo)] = dot_f32_lanes(qv[v], kr, hd);
+                }
+                /* softmax over each vector's own keys, the weights in place */
+                for (int v = 0; v < nqv; v++) {
+                    float *sc = score + (size_t)v * span + (lo[v] - jlo);
+                    const int cnt = hi[v] - lo[v] + 1;
+                    float best = -INFINITY, den = 0;
+                    for (int j = 0; j < cnt; j++) if (sc[j] > best) best = sc[j];
+                    for (int j = 0; j < cnt; j++) { sc[j] = expf(sc[j] - best); den += sc[j]; }
+                    const float inv_den = 1.0f / den;
+                    for (int j = 0; j < cnt; j++) sc[j] *= inv_den;
+                }
+                /* values: every value row once, added to the outputs of the vectors that see it */
+                for (int j = jlo, slot = jlo % rows; j <= jhi; j++, slot = slot + 1 == rows ? 0 : slot + 1) {
+                    const float *vr = Vb + (size_t)slot * kd;
+                    for (int v = 0; v < nqv; v++) {
+                        if (j < lo[v] || j > hi[v]) continue;
+                        const float w = score[(size_t)v * span + (j - jlo)];
+                        float *o = ov[v];
+                        #pragma omp simd
+                        for (int i = 0; i < hd; i++) o[i] += w * vr[i];
+                    }
                 }
             }
         free(score);
     }
+    if (pf_on()) g_pf[PF_ATTN] += now_s() - ta;
     dw_matmul(out, ctxv, n, &l->o);
     free(ctxv); free(q);
 }
@@ -794,6 +924,7 @@ static void mlp(const DW *gate, const DW *up, const DW *down, const float *xn, i
     const int F = gate->O;
     float *g = xmalloc((size_t)n * F * sizeof(float), "mlp gate");
     float *u = xmalloc((size_t)n * F * sizeof(float), "mlp up");
+    g_pf_cat = PF_MLP;
     dw_matmul(g, xn, n, gate);
     dw_matmul(u, xn, n, up);
     #pragma omp parallel for schedule(static)
@@ -808,7 +939,8 @@ static void mlp(const DW *gate, const DW *up, const DW *down, const float *xn, i
 static int64_t emat_bytes(Model *m, const EMat *e) {
     st_tensor *t = st_find(&m->S, e->name);
     if (!t) st_die_missing(&m->S, e->name);
-    if (st_is_ggml(t->dtype)) return gq_row_bytes(st_ggml_type(t->dtype), e->I) * e->O;
+    if (st_is_ggml(t->dtype))   /* in the form dw_load_at holds it */
+        return gq_row_bytes(coli_ggml_held_type(st_ggml_type(t->dtype), e->O, e->I, "GEMMA4_ROWS16"), e->I) * e->O;
     if (t->dtype == 0 && g_dense_bits == 0) return (int64_t)e->O * e->I * 2;
     if (g_dense_bits == 8) return (int64_t)e->O * e->I + (int64_t)e->O * 4;
     return (int64_t)e->O * e->I * 4;
@@ -897,7 +1029,14 @@ static const ESlot *expert_get(Model *m, int li, int e) {
 
 /* The routed experts of layer li over n rows: resid the attention's residual (what the router
  * reads), x2 the experts' normed input; out [n, H] */
+static void moe_body(Model *m, int li, const float *resid, const float *x2, int n, float *out);
 static void moe(Model *m, int li, const float *resid, const float *x2, int n, float *out) {
+    const double t0 = pf_on() ? now_s() : 0;
+    g_pf_cat = PF_N;
+    moe_body(m, li, resid, x2, n, out);
+    if (pf_on()) g_pf[PF_MOE] += now_s() - t0;
+}
+static void moe_body(Model *m, int li, const float *resid, const float *x2, int n, float *out) {
     const Cfg *c = &m->c;
     Layer *l = &m->L[li];
     const int H = c->hidden, E = c->n_experts, K = c->topk, I = c->moe_inter;
@@ -971,9 +1110,11 @@ static void moe(Model *m, int li, const float *resid, const float *x2, int n, fl
 static void ple_inputs(Model *m, const int *ids, const float *emb, int n, float *pli) {
     const Cfg *c = &m->c;
     const int L = c->n_layers, P = c->ple, LP = L * P;
+    g_pf_cat = PF_PLE;
     dw_matmul(pli, emb, n, &m->ple_model_proj);
-    float *row = xmalloc((size_t)LP * sizeof(float), "per-layer row");
+    #pragma omp parallel for schedule(static)
     for (int t = 0; t < n; t++) {
+        float *row = xmalloc((size_t)LP * sizeof(float), "per-layer row");
         float *x = pli + (size_t)t * LP;
         for (int i = 0; i < LP; i++) x[i] *= m->ple_proj_scale;
         for (int li = 0; li < L; li++) rmsnorm(x + (size_t)li * P, x + (size_t)li * P, m->ple_norm, P, c->eps);
@@ -981,8 +1122,8 @@ static void ple_inputs(Model *m, const int *ids, const float *emb, int n, float 
         rowtab_read(&m->ple_tab, ids[t], row);
         const float s2 = (float)(1.0 / sqrt(2.0));
         for (int i = 0; i < LP; i++) x[i] = (x[i] + row[i] * m->ple_scale) * s2;
+        free(row);
     }
-    free(row);
 }
 
 /* One block of n tokens (n <= chunk) at m->pos. logits: NULL, or [n, V] when all_rows, else [V]
@@ -1006,47 +1147,59 @@ static void forward(Model *m, const int *ids, int n, float *logits, int all_rows
     if (P) ple_inputs(m, ids, h, n, pli);
     for (int li = 0; li < L; li++) {
         Layer *l = &m->L[li];
+        #pragma omp parallel for schedule(static)
         for (int t = 0; t < n; t++) rmsnorm(xn + (size_t)t * H, h + (size_t)t * H, l->ln_in, H, c->eps);
         attention(m, li, xn, n, m->pos, a);
+        #pragma omp parallel for schedule(static)
         for (int t = 0; t < n; t++) {
             rmsnorm(a + (size_t)t * H, a + (size_t)t * H, l->ln_post_attn, H, c->eps);
             for (int i = 0; i < H; i++) h[(size_t)t * H + i] += a[(size_t)t * H + i];
         }
+        #pragma omp parallel for schedule(static)
         for (int t = 0; t < n; t++) rmsnorm(xn + (size_t)t * H, h + (size_t)t * H, l->ln_pre_ffn, H, c->eps);
         mlp(&l->gate, &l->up, &l->down, xn, n, a);
         if (c->moe) {
+            #pragma omp parallel for schedule(static)
             for (int t = 0; t < n; t++) {
                 rmsnorm(a + (size_t)t * H, a + (size_t)t * H, l->ln_post_ffn1, H, c->eps);
                 rmsnorm(xn + (size_t)t * H, h + (size_t)t * H, l->ln_pre_ffn2, H, c->eps);
             }
             moe(m, li, h, xn, n, b);
+            #pragma omp parallel for schedule(static)
             for (int t = 0; t < n; t++) {
                 rmsnorm(b + (size_t)t * H, b + (size_t)t * H, l->ln_post_ffn2, H, c->eps);
                 for (int i = 0; i < H; i++) a[(size_t)t * H + i] += b[(size_t)t * H + i];
             }
         }
+        #pragma omp parallel for schedule(static)
         for (int t = 0; t < n; t++) {
             rmsnorm(a + (size_t)t * H, a + (size_t)t * H, l->ln_post_ffn, H, c->eps);
             for (int i = 0; i < H; i++) h[(size_t)t * H + i] += a[(size_t)t * H + i];
         }
         if (P) {   /* the per-layer input gated into the residual */
+            g_pf_cat = PF_PLE;
             dw_matmul(pg, h, n, &l->ple_gate);
+            #pragma omp parallel for schedule(static)
             for (int t = 0; t < n; t++) {
                 const float *in = pli + ((size_t)t * L + li) * P;
                 float *g = pg + (size_t)t * P;
                 for (int i = 0; i < P; i++) g[i] = gelu_tanh(g[i]) * in[i];
             }
             dw_matmul(a, pg, n, &l->ple_proj);
+            #pragma omp parallel for schedule(static)
             for (int t = 0; t < n; t++) {
                 rmsnorm(a + (size_t)t * H, a + (size_t)t * H, l->ln_ple, H, c->eps);
                 for (int i = 0; i < H; i++) h[(size_t)t * H + i] += a[(size_t)t * H + i];
             }
         }
+        #pragma omp parallel for schedule(static)
         for (int64_t i = 0; i < (int64_t)n * H; i++) h[i] *= l->scalar;
     }
     if (logits) {
         const int from = all_rows ? 0 : n - 1, rows = n - from;
+        #pragma omp parallel for schedule(static)
         for (int t = from; t < n; t++) rmsnorm(xn + (size_t)(t - from) * H, h + (size_t)t * H, m->norm, H, c->eps);
+        g_pf_cat = PF_HEAD;
         dw_matmul(logits, xn, rows, &m->head);
         if (c->softcap > 0) {
             const float cap = c->softcap;
@@ -1061,12 +1214,14 @@ static void forward(Model *m, const int *ids, int n, float *logits, int all_rows
 /* A prompt in blocks of m->chunk rows: the last row's logits, or every row's into all_logits */
 static void prefill(Model *m, const int *ids, int n, float *logits, float *all_logits) {
     const int V = m->c.vocab;
+    const double t0 = pf_on() ? now_s() : 0;
     for (int b = 0; b < n; b += m->chunk) {
         const int nb = n - b < m->chunk ? n - b : m->chunk;
         if (all_logits) forward(m, ids + b, nb, all_logits + (size_t)b * V, 1);
         else forward(m, ids + b, nb, b + nb == n ? logits : NULL, 0);
     }
     if (all_logits && logits) memcpy(logits, all_logits + (size_t)(n - 1) * V, (size_t)V * sizeof(float));
+    if (pf_on()) { g_pf[PF_ALL] += now_s() - t0; pf_report(); }
 }
 
 static int argmax(const float *x, int n) {
@@ -1181,7 +1336,9 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
         if (getenv("COLI_PREFIX_LOG"))
             fprintf(stderr, "[PREFIX] reusing %d of %d prompt tokens\n", keep, n_prompt);
         coli_serve_write_accept(stdout, cmd.id, n_prompt);
+        const double t_prefill = now_s();
         prefill(m, ids + keep, n_prompt - keep, logits, NULL);
+        const double prefill_s = now_s() - t_prefill;
         int emitted = 0, limited = 1, cancelled = 0, done_early = 0;
         while (emitted < budget && !cancelled && !done_early) {
             const int token = sample(logits, c->vocab, cmd.temperature, cmd.top_p);
@@ -1209,6 +1366,13 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
             continue;
         }
         const double wall = now_s() - started;
+        {   /* one line a request in the server's log: counts and times, no text */
+            const double gen_s = wall - prefill_s - (t_prefill - started);
+            fprintf(stderr, "[gemma4] request: %d prompt tokens, %d reused, read in %.1f s (%.1f tok/s); "
+                    "%d generated in %.1f s (%.1f tok/s)\n", n_prompt, keep, prefill_s,
+                    prefill_s > 0 ? (n_prompt - keep) / prefill_s : 0.0, emitted, gen_s, gen_s > 0 ? emitted / gen_s : 0.0);
+            fflush(stderr);
+        }
         const uint64_t th = m->e_hits - hits0, tm = m->e_miss - miss0;
         ColiServeDone done = { emitted, wall > 0 ? emitted / wall : 0.0,
                                (th + tm) ? 100.0 * th / (double)(th + tm) : 0.0, rss_gb(), n_prompt, limited };
