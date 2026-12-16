@@ -1237,6 +1237,10 @@ static int prob_desc(const void *a, const void *b) {
     const float x = ((const ProbId *)a)->p, y = ((const ProbId *)b)->p;
     return x < y ? 1 : x > y ? -1 : 0;
 }
+/* Nucleus sampling. The nucleus is the most probable tokens up to top_p of the mass: only the
+ * tokens above a floor (1e-5 of the mass) are sorted when their mass covers top_p, which then
+ * lies inside them (every one of them comes before every other in the sorted order), else all
+ * are; a full sort of the vocabulary (262,144) a token cost more than the rest of sampling. */
 static int sample(const float *logits, int vocab, float temperature, float top_p) {
     if (!(temperature > 0)) return argmax(logits, vocab);
     const double mx = logits[argmax(logits, vocab)];
@@ -1245,10 +1249,18 @@ static int sample(const float *logits, int vocab, float temperature, float top_p
     for (int i = 0; i < vocab; i++) { pr[i].p = (float)exp((logits[i] - mx) / temperature); pr[i].id = i; sum += pr[i].p; }
     int n = vocab;
     if (top_p > 0 && top_p < 1) {
-        qsort(pr, (size_t)vocab, sizeof(ProbId), prob_desc);
+        const float floor_p = (float)(sum * 1e-5);
+        int c = 0; double mass = 0;
+        for (int i = 0; i < vocab; i++)
+            if (pr[i].p >= floor_p) { mass += pr[i].p; pr[c++] = pr[i]; }
+        if (mass / sum < top_p) {   /* the floor left out part of the nucleus: every token */
+            for (int i = 0; i < vocab; i++) { pr[i].p = (float)exp((logits[i] - mx) / temperature); pr[i].id = i; }
+            c = vocab;
+        }
+        qsort(pr, (size_t)c, sizeof(ProbId), prob_desc);
         double acc = 0;
-        for (n = 0; n < vocab; n++) { acc += pr[n].p / sum; if (acc >= top_p) { n++; break; } }
-        if (n > vocab) n = vocab;
+        for (n = 0; n < c; n++) { acc += pr[n].p / sum; if (acc >= top_p) { n++; break; } }
+        if (n > c) n = c;
         sum = 0;
         for (int i = 0; i < n; i++) sum += pr[i].p;
     }
