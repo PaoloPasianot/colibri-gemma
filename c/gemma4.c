@@ -331,8 +331,9 @@ static const char *const PF_NAME[PF_N] = { "attention projections", "MLP", "per-
 static double g_pf[PF_N + 1];   /* the last: time already counted by a caller */
 static int g_pf_on = -1, g_pf_cat = PF_PROJ;
 static int pf_on(void) { if (g_pf_on < 0) { const char *e = getenv("GEMMA4_PROFILE"); g_pf_on = e && *e && *e != '0'; } return g_pf_on; }
-static void pf_report(void) {
+static void pf_report(const char *what) {
     if (!pf_on() || g_pf[PF_ALL] <= 0) return;
+    fprintf(stderr, "[profile] %s\n", what);
     double known = 0;
     for (int i = 0; i < PF_ALL; i++) known += g_pf[i];
     for (int i = 0; i < PF_ALL; i++)
@@ -1147,31 +1148,31 @@ static void forward(Model *m, const int *ids, int n, float *logits, int all_rows
     if (P) ple_inputs(m, ids, h, n, pli);
     for (int li = 0; li < L; li++) {
         Layer *l = &m->L[li];
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for schedule(static) if (n > 1)
         for (int t = 0; t < n; t++) rmsnorm(xn + (size_t)t * H, h + (size_t)t * H, l->ln_in, H, c->eps);
         attention(m, li, xn, n, m->pos, a);
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for schedule(static) if (n > 1)
         for (int t = 0; t < n; t++) {
             rmsnorm(a + (size_t)t * H, a + (size_t)t * H, l->ln_post_attn, H, c->eps);
             for (int i = 0; i < H; i++) h[(size_t)t * H + i] += a[(size_t)t * H + i];
         }
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for schedule(static) if (n > 1)
         for (int t = 0; t < n; t++) rmsnorm(xn + (size_t)t * H, h + (size_t)t * H, l->ln_pre_ffn, H, c->eps);
         mlp(&l->gate, &l->up, &l->down, xn, n, a);
         if (c->moe) {
-            #pragma omp parallel for schedule(static)
+            #pragma omp parallel for schedule(static) if (n > 1)
             for (int t = 0; t < n; t++) {
                 rmsnorm(a + (size_t)t * H, a + (size_t)t * H, l->ln_post_ffn1, H, c->eps);
                 rmsnorm(xn + (size_t)t * H, h + (size_t)t * H, l->ln_pre_ffn2, H, c->eps);
             }
             moe(m, li, h, xn, n, b);
-            #pragma omp parallel for schedule(static)
+            #pragma omp parallel for schedule(static) if (n > 1)
             for (int t = 0; t < n; t++) {
                 rmsnorm(b + (size_t)t * H, b + (size_t)t * H, l->ln_post_ffn2, H, c->eps);
                 for (int i = 0; i < H; i++) a[(size_t)t * H + i] += b[(size_t)t * H + i];
             }
         }
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for schedule(static) if (n > 1)
         for (int t = 0; t < n; t++) {
             rmsnorm(a + (size_t)t * H, a + (size_t)t * H, l->ln_post_ffn, H, c->eps);
             for (int i = 0; i < H; i++) h[(size_t)t * H + i] += a[(size_t)t * H + i];
@@ -1179,25 +1180,25 @@ static void forward(Model *m, const int *ids, int n, float *logits, int all_rows
         if (P) {   /* the per-layer input gated into the residual */
             g_pf_cat = PF_PLE;
             dw_matmul(pg, h, n, &l->ple_gate);
-            #pragma omp parallel for schedule(static)
+            #pragma omp parallel for schedule(static) if (n > 1)
             for (int t = 0; t < n; t++) {
                 const float *in = pli + ((size_t)t * L + li) * P;
                 float *g = pg + (size_t)t * P;
                 for (int i = 0; i < P; i++) g[i] = gelu_tanh(g[i]) * in[i];
             }
             dw_matmul(a, pg, n, &l->ple_proj);
-            #pragma omp parallel for schedule(static)
+            #pragma omp parallel for schedule(static) if (n > 1)
             for (int t = 0; t < n; t++) {
                 rmsnorm(a + (size_t)t * H, a + (size_t)t * H, l->ln_ple, H, c->eps);
                 for (int i = 0; i < H; i++) h[(size_t)t * H + i] += a[(size_t)t * H + i];
             }
         }
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for schedule(static) if (n > 1)
         for (int64_t i = 0; i < (int64_t)n * H; i++) h[i] *= l->scalar;
     }
     if (logits) {
         const int from = all_rows ? 0 : n - 1, rows = n - from;
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for schedule(static) if (n > 1)
         for (int t = from; t < n; t++) rmsnorm(xn + (size_t)(t - from) * H, h + (size_t)t * H, m->norm, H, c->eps);
         g_pf_cat = PF_HEAD;
         dw_matmul(logits, xn, rows, &m->head);
@@ -1221,7 +1222,7 @@ static void prefill(Model *m, const int *ids, int n, float *logits, float *all_l
         else forward(m, ids + b, nb, b + nb == n ? logits : NULL, 0);
     }
     if (all_logits && logits) memcpy(logits, all_logits + (size_t)(n - 1) * V, (size_t)V * sizeof(float));
-    if (pf_on()) { g_pf[PF_ALL] += now_s() - t0; pf_report(); }
+    if (pf_on()) { g_pf[PF_ALL] += now_s() - t0; pf_report("prompt (cumulative)"); }
 }
 
 static int argmax(const float *x, int n) {
@@ -1501,6 +1502,7 @@ int main(int argc, char **argv) {
     }
     float temperature = getenv("COLI_TEMP") ? (float)atof(getenv("COLI_TEMP")) : 0.0f;
     int eos[8], n_eos = coli_load_stop_ids(dir, eos, 8, NULL);
+    if (pf_on()) memset(g_pf, 0, sizeof(g_pf));   /* from here on: decode */
     double td = now_s();
     int produced = 0;
     char piece[512];
@@ -1515,8 +1517,13 @@ int main(int argc, char **argv) {
         fflush(stdout);
         produced++;
         if (stop && have_tok && !ids_text) break;
-        if (g + 1 < ngen) forward(m, &token, 1, logits, 0);
+        if (g + 1 < ngen) {
+            const double tf = pf_on() ? now_s() : 0;
+            forward(m, &token, 1, logits, 0);
+            if (pf_on()) g_pf[PF_ALL] += now_s() - tf;
+        }
     }
+    pf_report("decode, one token at a time");
     printf("\n");
     fflush(stdout);
     double decode_s = now_s() - td;
