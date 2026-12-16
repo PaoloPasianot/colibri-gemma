@@ -49,9 +49,13 @@
  *   SERVE=1            the gateway's protocol on stdin/stdout (coli serve), CTX the context
  *   GEMMA4_RING_SPARE  rows a sliding layer keeps past window + chunk (512): how far back into the
  *                      previous turn a served prompt can diverge and still reuse the state
+ *   GEMMA4_KV_DIR      served: a directory for the state at the end of a prompt's system turn
+ *                      (an agent's instructions and tools), written once and read back when a later
+ *                      prompt begins with the same turn, so a new session does not read it again;
+ *                      only a system turn, the newest four kept (kv_snap_save)
  *   GEMMA4_ROWS16      0: a GGUF's matrices as the file has them; by default interleaved by 16 rows
- *                      where the type has that form and the build its kernels (x86-64 with AVX2):
- *                      the prompt's logits bit for bit the file rows', decode about twice as fast
+ *                      where the type has that form and the build its kernels (x86-64 with AVX2,
+ *                      AArch64 with the dot product): decode about twice as fast
  *   GEMMA4_PROFILE     1: where a prompt's time goes, on stderr after each prompt
  *   Served (SERVE=1), a line a request on stderr: the prompt's tokens, how many came from the
  *   previous request's state, the times to read it and to generate (counts and times, no text).
@@ -74,6 +78,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <utime.h>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -700,9 +707,176 @@ static int kv_rewind(Model *m, int keep) {
         const Layer *l = &m->L[li];
         if (c->src[li] != li || c->global[li] || keep == 0) continue;
         if (jmin < m->pos - l->rows) return 0;
+        /* the ring itself, not only its length: a state read back from disk (kv_snap_load) holds
+         * just the window its last position needs */
+        for (int j = jmin; j < keep; j++) if (l->ring_pos[j % l->rows] != j) return 0;
     }
     m->pos = keep;
     if (m->kvp.len > keep) m->kvp.len = keep;
+    return 1;
+}
+
+/* ---- The system turn's state on disk (GEMMA4_KV_DIR, served only) ---------------------------
+ * An agent sends the same system turn (its instructions and tool declarations, often 1,000-2,000
+ * tokens) at the top of every conversation, and reading it was most of the wait before a new
+ * session's first word. Here the state at the end of that turn -- the K and V rows each layer that
+ * keeps its own needs from then on: every position for a global layer, the last window - 1 for a
+ * sliding one -- is written once to a file named by the model and the turn's ids, and read back
+ * when a later prompt begins with the same ids and the state in memory does not already hold
+ * them. The rows are the float32 the prefill computed, so a prompt read on top of them gives the
+ * logits it would have given read whole (block invariance; tests/gemma4_tiny_harness.py holds it).
+ * Only a turn opened as `<|turn>system` and closed by `<turn|>` is kept: never a user's turn, so no
+ * message text reaches the disk unless a client puts it in its system turn. A file names the build
+ * and the model's files it came from, and a file whose header or ids disagree is ignored. */
+#define KV_SNAP_MAGIC "G4KVSNP1"
+#define KV_SNAP_KEEP 4                /* files kept in the directory, the newest */
+static const char *g_kv_dir;
+static uint64_t g_kv_key;
+static int g_turn_open = -1, g_turn_close = -1;
+
+static uint64_t fnv1a(uint64_t h, const void *p, size_t n) {
+    const unsigned char *b = (const unsigned char *)p;
+    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; }
+    return h;
+}
+static uint64_t fnv_str(uint64_t h, const char *s) { return fnv1a(h, s ? s : "", (s ? strlen(s) : 0) + 1); }
+
+/* what the rows depend on: this build, its kernels and switches, the model's config and files */
+static uint64_t kv_model_key(Model *m, const char *dir) {
+    uint64_t h = 1469598103934665603ull;
+    h = fnv_str(h, KV_SNAP_MAGIC); h = fnv_str(h, __DATE__ " " __TIME__); h = fnv_str(h, r16_kernels());
+    h = fnv_str(h, getenv("GEMMA4_ROWS16")); h = fnv_str(h, getenv("GQ_EXACT"));
+    h = fnv1a(h, &g_dense_bits, sizeof(g_dense_bits));
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/config.json", dir);
+    FILE *f = fopen(path, "rb");
+    if (f) { char buf[65536]; size_t r; while ((r = fread(buf, 1, sizeof(buf), f)) > 0) h = fnv1a(h, buf, r); fclose(f); }
+    for (int i = 0; i < m->S.nfd; i++) {
+        struct stat sb; int64_t sz = -1, mt = -1;
+        if (m->S.paths[i] && stat(m->S.paths[i], &sb) == 0) { sz = (int64_t)sb.st_size; mt = (int64_t)sb.st_mtime; }
+        h = fnv_str(h, m->S.paths[i]); h = fnv1a(h, &sz, sizeof(sz)); h = fnv1a(h, &mt, sizeof(mt));
+    }
+    return h;
+}
+static int tok_single(Tok *T, const char *s) {
+    int ids[8];
+    const int n = tok_encode(T, s, (int)strlen(s), ids, 8);
+    return n == 1 ? ids[0] : -1;
+}
+/* the position after the first turn's `<turn|>` when that turn is the system's, else 0 */
+static int system_turn_end(Tok *T, const int *ids, int n) {
+    if (g_turn_open < 0 || g_turn_close < 0 || n < 4) return 0;
+    const int o = ids[0] == g_turn_open ? 0 : ids[1] == g_turn_open ? 1 : -1;
+    if (o < 0) return 0;
+    char piece[64];
+    const int w = tok_decode(T, &ids[o + 1], 1, piece, (int)sizeof(piece) - 1);
+    if (w < 6 || strncmp(piece, "system", 6)) return 0;
+    for (int i = o + 2; i < n; i++) {
+        if (ids[i] == g_turn_open) return 0;
+        if (ids[i] == g_turn_close) return i + 1;
+    }
+    return 0;
+}
+static void kv_snap_path(char *out, size_t cap, const int *ids, int n, const char *suffix) {
+    const uint64_t h = fnv1a(fnv1a(g_kv_key, &n, sizeof(n)), ids, (size_t)n * sizeof(int));
+    snprintf(out, cap, "%s/%016llx.g4kv%s", g_kv_dir, (unsigned long long)h, suffix);
+}
+/* the positions layer li keeps for a state of n positions: every one, or a sliding window's */
+static int kv_snap_first(const Model *m, int li, int n) {
+    if (m->c.global[li]) return 0;
+    const int f = n - (m->c.window - 1);
+    return f > 0 ? f : 0;
+}
+static int kv_snap_write_all(FILE *f, const void *p, size_t n) { return fwrite(p, 1, n, f) == n; }
+
+/* the state's first n positions into the directory; the oldest files past KV_SNAP_KEEP go */
+static void kv_snap_save(Model *m, const int *ids, int n) {
+    const Cfg *c = &m->c;
+    char path[4096], tmp[4200];
+    kv_snap_path(path, sizeof(path), ids, n, "");
+    if (access(path, F_OK) == 0) return;
+    kv_snap_path(tmp, sizeof(tmp), ids, n, ".tmp");
+#ifdef _WIN32
+    FILE *f = fopen(tmp, "wb");
+#else
+    const int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    FILE *f = fd >= 0 ? fdopen(fd, "wb") : NULL;
+#endif
+    if (!f) { fprintf(stderr, "[gemma4] cannot write %s: %s\n", tmp, strerror(errno)); return; }
+    int ok = kv_snap_write_all(f, KV_SNAP_MAGIC, 8) && kv_snap_write_all(f, &g_kv_key, 8) &&
+             kv_snap_write_all(f, &n, 4) && kv_snap_write_all(f, ids, (size_t)n * sizeof(int));
+    for (int li = 0; li < c->n_layers && ok; li++) {
+        const Layer *l = &m->L[li];
+        if (c->src[li] != li) continue;
+        const int kd = c->kvh[li] * c->hd[li], first = kv_snap_first(m, li, n);
+        const int head[3] = { li, kd, first };
+        ok = kv_snap_write_all(f, head, sizeof(head));
+        for (int p = first; p < n && ok; p++) {
+            const int slot = p % l->rows;
+            if (l->ring_pos[slot] != p) { ok = 0; break; }   /* not in the ring: no file */
+            ok = kv_snap_write_all(f, l->K + (size_t)slot * kd, (size_t)kd * sizeof(float)) &&
+                 kv_snap_write_all(f, l->V + (size_t)slot * kd, (size_t)kd * sizeof(float));
+        }
+    }
+    ok = ok && kv_snap_write_all(f, KV_SNAP_MAGIC, 8);
+    ok = (fclose(f) == 0) && ok;
+    if (!ok || rename(tmp, path) != 0) { remove(tmp); fprintf(stderr, "[gemma4] system turn not saved (%s)\n", path); return; }
+    /* the newest KV_SNAP_KEEP stay */
+    DIR *d = opendir(g_kv_dir);
+    if (!d) return;
+    char *names[256]; time_t when[256]; int k = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) && k < 256) {
+        const size_t len = strlen(e->d_name);
+        if (len < 6 || strcmp(e->d_name + len - 5, ".g4kv")) continue;
+        char full[4400]; struct stat sb;
+        snprintf(full, sizeof(full), "%s/%s", g_kv_dir, e->d_name);
+        if (stat(full, &sb) != 0) continue;
+        names[k] = strdup(full); when[k] = sb.st_mtime; if (names[k]) k++;
+    }
+    closedir(d);
+    while (k > KV_SNAP_KEEP) {
+        int old = 0;
+        for (int i = 1; i < k; i++) if (when[i] < when[old]) old = i;
+        if (strcmp(names[old], path)) remove(names[old]);
+        free(names[old]); names[old] = names[k - 1]; when[old] = when[k - 1]; k--;
+    }
+    for (int i = 0; i < k; i++) free(names[i]);
+}
+/* the state of ids[0..n) back from the directory: 1 when read (the model then at position n), 0
+ * when there is no such file or it does not fit (the model reset) */
+static int kv_snap_load(Model *m, const int *ids, int n) {
+    const Cfg *c = &m->c;
+    char path[4096];
+    kv_snap_path(path, sizeof(path), ids, n, "");
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    model_reset(m);
+    char magic[8]; uint64_t key = 0; int nn = -1, ok = 1;
+    ok = fread(magic, 1, 8, f) == 8 && !memcmp(magic, KV_SNAP_MAGIC, 8) && fread(&key, 8, 1, f) == 1 && key == g_kv_key &&
+         fread(&nn, 4, 1, f) == 1 && nn == n && n < m->ctx;
+    int *fid = ok ? xmalloc((size_t)n * sizeof(int), "snapshot ids") : NULL;
+    ok = ok && fread(fid, sizeof(int), (size_t)n, f) == (size_t)n && !memcmp(fid, ids, (size_t)n * sizeof(int));
+    free(fid);
+    for (int li = 0; li < c->n_layers && ok; li++) {
+        Layer *l = &m->L[li];
+        if (c->src[li] != li) continue;
+        const int kd = c->kvh[li] * c->hd[li], first = kv_snap_first(m, li, n);
+        int head[3];
+        ok = fread(head, sizeof(int), 3, f) == 3 && head[0] == li && head[1] == kd && head[2] == first && n - first <= l->rows;
+        for (int p = first; p < n && ok; p++) {
+            const int slot = p % l->rows;
+            ok = fread(l->K + (size_t)slot * kd, sizeof(float), (size_t)kd, f) == (size_t)kd &&
+                 fread(l->V + (size_t)slot * kd, sizeof(float), (size_t)kd, f) == (size_t)kd;
+            l->ring_pos[slot] = p;
+        }
+    }
+    ok = ok && fread(magic, 1, 8, f) == 8 && !memcmp(magic, KV_SNAP_MAGIC, 8);
+    fclose(f);
+    if (!ok) { model_reset(m); remove(path); return 0; }   /* not this state's file after all: written again */
+    m->pos = n;
+    kv_prefix_record(&m->kvp, ids, 0, n);
+    utime(path, NULL);   /* the newest is the last used */
     return 1;
 }
 
@@ -1339,6 +1513,14 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
     coli_serve_stdio_init();
     int eos[8];
     const int n_eos = coli_load_stop_ids(dir, eos, 8, NULL);
+    g_kv_dir = getenv("GEMMA4_KV_DIR");
+    if (g_kv_dir && !*g_kv_dir) g_kv_dir = NULL;
+    if (g_kv_dir) {
+        g_kv_key = kv_model_key(m, dir);
+        g_turn_open = tok_single(tokenizer, "<|turn>"); g_turn_close = tok_single(tokenizer, "<turn|>");
+        if (g_turn_open < 0 || g_turn_close < 0) g_kv_dir = NULL;
+        else fprintf(stderr, "[gemma4] system turns kept in %s\n", g_kv_dir);
+    }
     coli_serve_write_ready_caps(stdout, rss_gb(), "vision=0");
     float *logits = xmalloc((size_t)c->vocab * sizeof(float), "logits");
     int *ids = xmalloc(((size_t)m->ctx + 1) * sizeof(int), "prompt ids");
@@ -1384,11 +1566,28 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
         }
         if (keep < m->pos && !kv_rewind(m, keep)) keep = 0;
         if (keep == 0) model_reset(m);
+        /* the system turn from disk when the state in memory holds less of it (GEMMA4_KV_DIR) */
+        const int sys_end = g_kv_dir && !m->kvp.tainted ? system_turn_end(tokenizer, ids, n_prompt - 1) : 0;
+        int from_disk = 0;
+        double snap_s = 0;
+        if (sys_end > keep) {
+            const double ts = now_s();
+            if (kv_snap_load(m, ids, sys_end)) { keep = sys_end; from_disk = 1; }
+            else if (keep > 0 && !kv_rewind(m, keep)) { keep = 0; model_reset(m); }
+            snap_s = now_s() - ts;
+        }
         if (getenv("COLI_PREFIX_LOG"))
             fprintf(stderr, "[PREFIX] reusing %d of %d prompt tokens\n", keep, n_prompt);
         coli_serve_write_accept(stdout, cmd.id, n_prompt);
         const double t_prefill = now_s();
-        prefill(m, ids + keep, n_prompt - keep, logits, NULL);
+        if (sys_end > keep) {   /* read up to the system turn's end, keep that state, then the rest */
+            prefill(m, ids + keep, sys_end - keep, NULL, NULL);
+            const double ts = now_s();
+            kv_snap_save(m, ids, sys_end);
+            fprintf(stderr, "[gemma4] system turn: %d tokens saved in %.2f s\n", sys_end, now_s() - ts);
+            prefill(m, ids + sys_end, n_prompt - sys_end, logits, NULL);
+        } else prefill(m, ids + keep, n_prompt - keep, logits, NULL);
+        if (from_disk) fprintf(stderr, "[gemma4] system turn: %d tokens read back from disk in %.2f s\n", sys_end, snap_s);
         const double prefill_s = now_s() - t_prefill;
         int emitted = 0, limited = 1, cancelled = 0, done_early = 0;
         while (emitted < budget && !cancelled && !done_early) {
