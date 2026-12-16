@@ -6,7 +6,8 @@
  *                            the type's scale is per 16, the exact integer dot and one fma), to
  *                            the bit; the gap to the row kernels (the same integers, other
  *                            roundings) below 1e-4 of the outputs' rms. Exit 0 on a build
- *                            without AVX2, where the forms are never made.
+ *                            without AVX2 or NEON's dot product, where the forms are never made;
+ *                            on NEON, the forms it has kernels for (gq_r16_kernel).
  *   test_gq_r16 bench [S] [reps]   ms per 2560 x 2560 matrix (48 of them, past the caches),
  *                            interleaved against the row kernels, S activation rows */
 #include <stdio.h>
@@ -20,12 +21,16 @@
 #include "../ggml_quants.h"
 
 #ifndef GQ_R16_ON
-int main(void) { puts("test_gq_r16: no AVX2 in this build, nothing to check (the forms are made only where their kernels are)"); return 0; }
+int main(void) { puts("test_gq_r16: no AVX2 or NEON dot product in this build, nothing to check (the forms are made only where their kernels are)"); return 0; }
 #else
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 static uint64_t rng = 88172645463325252ULL;
 static inline uint32_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (uint32_t)rng; }
+#if defined(__F16C__)
 static uint16_t f16_of(float v) { return (uint16_t)_cvtss_sh(v, 0); }
+#else
+static uint16_t f16_of(float v) { __fp16 h = (__fp16)v; uint16_t r; memcpy(&r, &h, 2); return r; }
+#endif
 /* rows of base type t with random codes and sane f16 scales */
 static void fill(int t, uint8_t *w, int rows, int I) {
     const int bb = GQ_TYPES[t].bytes, nb = I / GQ_TYPES[t].blck;
@@ -81,6 +86,22 @@ int main(int argc, char **argv) {
     if (argc < 2 || strcmp(argv[1], "bench")) {
         int fails = 0;
         for (int t16 = GQ_Q2_0_R16; t16 < GQ_R16_END; t16++) {
+            if (!gq_r16_kernel(t16)) {   /* never made here, but read all the same: through the file's rows */
+                const int t = gq_r16_base(t16), I = 512, S = 3, R = 32; double worst = 0;
+                const int64_t rb = gq_row_bytes(t, I), hb = gq_row_bytes(t16, I);
+                if (rb <= 0 || hb <= 0) { printf("%-10s no kernel in this build, never made\n", gq_type_name(t16)); continue; }
+                uint8_t *src = malloc((size_t)rb * R), *g = malloc((size_t)hb * R);
+                float *x = malloc((size_t)S * I * 4), *y2 = malloc((size_t)S * R * 4), *y3 = malloc((size_t)S * R * 4);
+                fill(t, src, R, I); for (int i = 0; i < S * I; i++) x[i] = ((int)(rnd() % 2001) - 1000) * 1e-3f;
+                gq_act a; memset(&a, 0, sizeof a); gq_act_set(&a, x, S, I);
+                gq_r16_pack(t16, g, src, R, I); gq_matmul_act(y2, &a, g, t16, R); gq_matmul_act(y3, &a, src, t, R);
+                double rms = 0; for (int i = 0; i < S * R; i++) rms += (double)y3[i] * y3[i]; rms = sqrt(rms / (S * R)) + 1e-30;
+                for (int i = 0; i < S * R; i++) { double e = fabs((double)y3[i] - y2[i]) / rms; if (e > worst) worst = e; }
+                printf("%-10s no kernel in this build, never made; read through the file's rows: gap %.2e of the rms\n", gq_type_name(t16), worst);
+                fails += worst > 1e-6;
+                free(src); free(g); free(x); free(y2); free(y3); gq_act_free(&a);
+                continue;
+            }
             const int t = gq_r16_base(t16), bl = GQ_TYPES[t].blck; int bad = 0, n = 0, trip = 0; double worst = 0;
             for (int I = 256; I <= 2560; I += 768) for (int S = 1; S <= 19; S += S < 9 ? 1 : 5) {
                 const int R = 48; const int64_t rb = gq_row_bytes(t, I), hb = gq_row_bytes(t16, I);
@@ -106,6 +127,20 @@ int main(int argc, char **argv) {
                    gq_type_name(t16), bad, n, trip ? "BROKEN" : "exact", worst);
             fails += bad + trip + (worst > 1e-4);
         }
+        {   /* the activations' quantization (AVX2, NEON) against the scalar loop, byte for byte */
+            const int n = 4096; float *x = malloc((size_t)n * 4); int8_t *q1 = malloc(n), *q2 = malloc(n);
+            float d1[128], d2[128]; int32_t s1[256], s2[256]; int bad = 0;
+            for (int r = 0; r < 50; r++) {
+                const float sc = r % 5 == 0 ? 1e-30f : r % 5 == 1 ? 1e6f : 1.f;
+                for (int i = 0; i < n; i++) x[i] = ((int)(rnd() % 200001) - 100000) * 1e-5f * sc * (i % 97 == 0 ? 50.f : 1.f);
+                if (r == 7) for (int i = 0; i < 64; i++) x[i] = 0.f;
+                if (r == 9) for (int i = 0; i < n; i++) x[i] = (float)((i % 255) - 127) * 0.5f;   /* ties of v * id */
+                gq_quant_act(x, n, q1, d1, s1); gq_quant_act_ref(x, n, q2, d2, s2);
+                bad += memcmp(q1, q2, n) || memcmp(d1, d2, sizeof d1) || memcmp(s1, s2, sizeof s1);
+            }
+            printf("activations: %d of 50 quantizations differ from the scalar loop\n", bad);
+            fails += bad; free(x); free(q1); free(q2);
+        }
         printf("test_gq_r16: %s\n", fails ? "FAILED" : "ok");
         return fails != 0;
     }
@@ -114,6 +149,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < S * D; i++) x[i] = sinf(i * 0.37f);
     gq_act a; memset(&a, 0, sizeof a); gq_act_set(&a, x, S, D);
     for (int t16 = GQ_Q2_0_R16; t16 < GQ_R16_END; t16++) {
+        if (!gq_r16_kernel(t16)) continue;
         const int t = gq_r16_base(t16); const int64_t rb = gq_row_bytes(t, D), hb = gq_row_bytes(t16, D);
         uint8_t **w = malloc(M * sizeof *w), **h = malloc(M * sizeof *h);
         for (int i = 0; i < M; i++) { w[i] = malloc((size_t)rb * D); h[i] = malloc((size_t)hb * D); fill(t, w[i], D, D); gq_r16_pack(t16, h[i], w[i], D, D); }

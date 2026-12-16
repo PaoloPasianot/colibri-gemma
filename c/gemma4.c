@@ -398,16 +398,22 @@ static void matmul_rows(float *y, const float *x, const void *W, int bf16, int S
     }
 }
 
+/* a GGUF matrix read by the integer kernels: its activations quantized once (coli_ggml_act, a buffer
+ * each thread keeps) may serve every such matrix that reads the same rows */
+static int dw_int(const DW *d) { return d->fmt == DW_GQ && gq_int_ok(d->gqt, d->I) && gq_row_bytes(d->gqt, d->I) > 0; }
+
 static void dw_matmul_raw(float *y, const float *x, int S, const DW *d) {
     switch (d->fmt) {
     case DW_F32:  matmul_rows(y, x, d->w, 0, S, d->I, d->O); break;
     case DW_BF16: matmul_rows(y, x, d->w, 1, S, d->I, d->O); break;
     case DW_I8:   matmul_q(y, x, (const int8_t *)d->w, d->s, S, d->I, d->O); break;
-    case DW_GQ:
+    case DW_GQ: {
+        gq_act *a = dw_int(d) ? coli_ggml_act(x, S, d->I) : NULL;
+        if (a) { gq_matmul_act(y, a, (const uint8_t *)d->w, d->gqt, d->O); break; }
         if (gq_matmul(y, x, (const uint8_t *)d->w, d->gqt, S, d->I, d->O) < 0) {
             fprintf(stderr, "[gemma4] a %s matrix has no CPU form here\n", gq_type_name(d->gqt)); exit(1);
         }
-        break;
+        break; }
     }
 }
 
@@ -416,6 +422,22 @@ static void dw_matmul(float *y, const float *x, int S, const DW *d) {
     const double t0 = compat_now_s();
     dw_matmul_raw(y, x, S, d);
     g_pf[g_pf_cat] += compat_now_s() - t0;
+}
+
+/* up to three matrices on the same rows x (q, k and v; gate and up): the activations quantized once
+ * for all of them, and two of the same height in one parallel region (gq_matmul2_act). Every output
+ * the bits dw_matmul gives it: the same codes and scales, the same kernels. */
+static void dw_matmul_same(float *const *y, const DW *const *d, int nd, const float *x, int S) {
+    int ok = 1;
+    for (int i = 0; i < nd; i++) ok &= dw_int(d[i]) && d[i]->I == d[0]->I;
+    gq_act *a = ok ? coli_ggml_act(x, S, d[0]->I) : NULL;
+    if (!a) { for (int i = 0; i < nd; i++) dw_matmul(y[i], x, S, d[i]); return; }
+    const double t0 = pf_on() ? compat_now_s() : 0;
+    if (nd == 2 && d[0]->O == d[1]->O)
+        gq_matmul2_act(y[0], (const uint8_t *)d[0]->w, d[0]->gqt, y[1], (const uint8_t *)d[1]->w, d[1]->gqt, a, d[0]->O);
+    else
+        for (int i = 0; i < nd; i++) gq_matmul_act(y[i], a, (const uint8_t *)d[i]->w, d[i]->gqt, d[i]->O);
+    if (pf_on()) g_pf[g_pf_cat] += compat_now_s() - t0;
 }
 
 static void dw_free(DW *d) { free(d->w); free(d->s); memset(d, 0, sizeof(*d)); }
@@ -451,6 +473,19 @@ static st_tensor *need_shape(shards *S, const char *name, int rank, const int64_
 /* A matrix [O, I] at element `off` of tensor `name` (a whole 2-D tensor, or one expert's slice
  * of a 3-D one): a GGUF's blocks kept as they are; BF16 kept (GEMMA4_DENSE_BITS=0) or widened;
  * F16 and F32 into the configured form. */
+/* bytes of the quantized matrices as the file's rows and interleaved by 16 (the banner says which) */
+static int64_t g_rows_file, g_rows_r16;
+static const char *r16_kernels(void) {
+#if defined(GQ_VNNI512)
+    return "AVX-512";
+#elif defined(GQ_R16_AVX2)
+    return "AVX2";
+#elif defined(GQ_R16_NEON)
+    return "NEON";
+#else
+    return "none";
+#endif
+}
 static void dw_load_at(DW *d, shards *S, const char *name, int64_t off, int O, int I) {
     memset(d, 0, sizeof(*d));
     st_tensor *t = st_find(S, name);
@@ -473,6 +508,7 @@ static void dw_load_at(DW *d, shards *S, const char *name, int64_t off, int O, i
          * through the R16 kernels, the same bits as the file rows' prompt kernels */
         const int held = coli_ggml_held_type(gt, O, I, "GEMMA4_ROWS16");
         d->fmt = DW_GQ; d->gqt = held;
+        __atomic_fetch_add(held == gt ? &g_rows_file : &g_rows_r16, bytes, __ATOMIC_RELAXED);
         if (held == gt) {
             d->w = xmalloc((size_t)bytes, name);
             st_pread_full(t->fd, d->w, bytes, t->off + row0 * rb, "pread blocks");
@@ -810,8 +846,14 @@ static void attention(Model *m, int li, const float *xn, int n, int p0, float *o
     Layer *kvl = &m->L[c->src[li]];
     const float *inv = glob ? m->inv_full : m->inv_swa;
     float *q = xmalloc((size_t)n * qd * sizeof(float), "q");
+    float *k = NULL, *v = NULL;
     g_pf_cat = PF_PROJ;
-    dw_matmul(q, xn, n, &l->q);
+    if (own) {   /* q, k and v read the same rows: one quantization */
+        k = xmalloc((size_t)n * kd * sizeof(float), "k");
+        v = l->v.w ? xmalloc((size_t)n * kd * sizeof(float), "v") : NULL;
+        float *const ys[3] = { q, k, v }; const DW *const ds[3] = { &l->q, &l->k, &l->v };
+        dw_matmul_same(ys, ds, v ? 3 : 2, xn, n);
+    } else dw_matmul(q, xn, n, &l->q);
     #pragma omp parallel for schedule(static)
     for (int t = 0; t < n; t++)
         for (int h = 0; h < nh; h++) {
@@ -820,10 +862,6 @@ static void attention(Model *m, int li, const float *xn, int n, int p0, float *o
             rope_head(qh, hd, inv, p0 + t);
         }
     if (own) {   /* this block's keys and values into the cache, before any row reads them */
-        float *k = xmalloc((size_t)n * kd * sizeof(float), "k");
-        float *v = l->v.w ? xmalloc((size_t)n * kd * sizeof(float), "v") : NULL;
-        dw_matmul(k, xn, n, &l->k);
-        if (v) dw_matmul(v, xn, n, &l->v);
         #pragma omp parallel for schedule(static)
         for (int t = 0; t < n; t++) {
             const int p = p0 + t, slot = p % l->rows;
@@ -926,8 +964,8 @@ static void mlp(const DW *gate, const DW *up, const DW *down, const float *xn, i
     float *g = xmalloc((size_t)n * F * sizeof(float), "mlp gate");
     float *u = xmalloc((size_t)n * F * sizeof(float), "mlp up");
     g_pf_cat = PF_MLP;
-    dw_matmul(g, xn, n, gate);
-    dw_matmul(u, xn, n, up);
+    float *const ys[2] = { g, u }; const DW *const ds[2] = { gate, up };
+    dw_matmul_same(ys, ds, 2, xn, n);
     #pragma omp parallel for schedule(static)
     for (int64_t i = 0; i < (int64_t)n * F; i++) g[i] = gelu_tanh(g[i]) * u[i];
     dw_matmul(out, g, n, down);
@@ -1463,6 +1501,9 @@ int main(int argc, char **argv) {
             c->n_layers, c->n_layers - glob, c->window, glob, shared,
             c->moe ? "MoE" : "dense", c->ple ? " + per-layer embeddings" : "",
             g_dense_bits == 0 ? "as stored" : g_dense_bits == 8 ? "int8" : "f32", m->ctx, c->prefix, now_s() - t0);
+    if (g_rows_file + g_rows_r16 > 0)
+        fprintf(stderr, "[gemma4] quantized matrices: %.2f GB interleaved by 16 rows (%s kernels), %.2f GB as the file's rows\n",
+                g_rows_r16 / 1e9, r16_kernels(), g_rows_file / 1e9);
 
     char tok_path[4096];
     snprintf(tok_path, sizeof(tok_path), "%s/tokenizer.json", dir);

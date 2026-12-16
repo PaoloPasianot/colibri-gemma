@@ -79,6 +79,11 @@ static inline __m512 gq_x16(const float *dd) {
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
+/* The row-interleaved forms (GQ_*_R16, below) on AArch64: NEON kernels built on the dot product
+ * (sdot by lane), for the forms gq_r16_kernel names. */
+#if defined(__ARM_NEON) && defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+#define GQ_R16_NEON 1
+#endif
 
 #if defined(__clang__)
 #define GQ_EXACT_BEGIN _Pragma("clang fp contract(off)")
@@ -166,15 +171,31 @@ static inline int gq_r16_group_bytes(int t) {
  * layout, a quarter more bytes. gq_r16_of never names them, so no engine holds its experts
  * larger without asking: gq_r16_of_grown does, for matrices an engine keeps resident. */
 static inline int gq_r16_grown(int r) { return r == GQ_IQ3_S_R16 || (r >= GQ_IQ2_XXS_R16 && r <= GQ_IQ1_M_R16); }
+/* whether this build has a kernel for form r: every form on x86 (AVX2, AVX-512), a part of them on
+ * AArch64 (GQ_R16_NEON). gq_r16_of and gq_r16_of_grown name only these, so no engine makes a form it
+ * would then read slowly; gq_r16_rows still reads any form, the others through the file's rows. */
+static inline int gq_r16_kernel(int r) {
+#ifdef GQ_R16_NEON
+    switch (r) {
+    case GQ_Q2_0_R16: case GQ_Q4_K_R16: case GQ_Q5_K_R16: case GQ_Q6_K_R16: case GQ_Q3_K_R16: case GQ_IQ4_XS_R16:
+    case GQ_Q8_0_R16: case GQ_Q4_0_R16: case GQ_IQ4_NL_R16: case GQ_IQ3_S_R16: case GQ_IQ3_XXS_R16: case GQ_Q2_K_R16: return 1;
+    default: return 0;
+    }
+#else
+    (void)r; return 1;
+#endif
+}
 static inline int gq_r16_of(int t) {
-    for (int r = GQ_Q2_0_R16; r < GQ_R16_END; r++) if (gq_r16_base(r) == t && !gq_r16_grown(r)) return r;
+    for (int r = GQ_Q2_0_R16; r < GQ_R16_END; r++) if (gq_r16_base(r) == t && !gq_r16_grown(r) && gq_r16_kernel(r)) return r;
     return -1;
 }
 /* the interleaved form of t that takes more bytes, or -1 (gq_r16_grown) */
 static inline int gq_r16_of_grown(int t) {
-    switch (t) { case GQ_IQ3_S: return GQ_IQ3_S_R16; case GQ_IQ2_XXS: return GQ_IQ2_XXS_R16; case GQ_IQ2_XS: return GQ_IQ2_XS_R16;
-                 case GQ_IQ2_S: return GQ_IQ2_S_R16; case GQ_IQ3_XXS: return GQ_IQ3_XXS_R16;
-                 case GQ_IQ1_S: return GQ_IQ1_S_R16; case GQ_IQ1_M: return GQ_IQ1_M_R16; default: return -1; }
+    int r;
+    switch (t) { case GQ_IQ3_S: r = GQ_IQ3_S_R16; break; case GQ_IQ2_XXS: r = GQ_IQ2_XXS_R16; break; case GQ_IQ2_XS: r = GQ_IQ2_XS_R16; break;
+                 case GQ_IQ2_S: r = GQ_IQ2_S_R16; break; case GQ_IQ3_XXS: r = GQ_IQ3_XXS_R16; break;
+                 case GQ_IQ1_S: r = GQ_IQ1_S_R16; break; case GQ_IQ1_M: r = GQ_IQ1_M_R16; break; default: return -1; }
+    return gq_r16_kernel(r) ? r : -1;
 }
 static inline const char *gq_type_name(int t) {
     static const char *r16[] = { "Q2_0r16", "Q4_Kr16", "Q5_Kr16", "Q6_Kr16", "Q3_Kr16", "IQ4_XSr16", "Q8_0r16", "Q4_0r16", "IQ4_NLr16", "IQ3_Sr16",
@@ -1504,9 +1525,32 @@ static inline void gq_quant_block_avx2(const float *v, int8_t *q, float *d, int3
     }
 }
 #endif
+#if !defined(__AVX2__) && defined(__ARM_NEON) && defined(__aarch64__)
+/* the same block on NEON: the maximum of |v| (exact in any order), the same scalar d and 1/d, v*id
+ * rounded to nearest even by vcvtn (lrintf's default mode), the same clamp. Byte for byte the
+ * scalar loop's codes, scales and sums (tests/test_gq_r16 checks it). */
+static inline void gq_quant_block_neon(const float *v, int8_t *q, float *d, int32_t *s16) {
+    float32x4_t x[8]; int32x4_t c[8];
+    for (int i = 0; i < 8; i++) x[i] = vld1q_f32(v + 4 * i);
+    float32x4_t a = vabsq_f32(x[0]);
+    for (int i = 1; i < 8; i++) a = vmaxq_f32(a, vabsq_f32(x[i]));
+    const float amax = vmaxvq_f32(a);
+    const float id = amax > 0.f ? 127.f / amax : 0.f;
+    *d = amax / 127.f;
+    const int32x4_t lo = vdupq_n_s32(-127), hi = vdupq_n_s32(127);
+    for (int i = 0; i < 8; i++) c[i] = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_n_f32(x[i], id)), lo), hi);
+    const int16x8_t h0 = vcombine_s16(vmovn_s32(c[0]), vmovn_s32(c[1])), h1 = vcombine_s16(vmovn_s32(c[2]), vmovn_s32(c[3]));
+    const int16x8_t h2 = vcombine_s16(vmovn_s32(c[4]), vmovn_s32(c[5])), h3 = vcombine_s16(vmovn_s32(c[6]), vmovn_s32(c[7]));
+    vst1q_s8(q, vcombine_s8(vmovn_s16(h0), vmovn_s16(h1))); vst1q_s8(q + 16, vcombine_s8(vmovn_s16(h2), vmovn_s16(h3)));
+    s16[0] = vaddvq_s32(vaddq_s32(vaddq_s32(c[0], c[1]), vaddq_s32(c[2], c[3])));
+    s16[1] = vaddvq_s32(vaddq_s32(vaddq_s32(c[4], c[5]), vaddq_s32(c[6], c[7])));
+}
+#endif
 static void gq_quant_act(const float *x, int64_t n, int8_t *xq, float *dx, int32_t *xs) {
 #if defined(__AVX2__)
     for (int64_t b = 0; b < n / 32; b++) gq_quant_block_avx2(x + b * 32, xq + b * 32, dx + b, xs + 2 * b);
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    for (int64_t b = 0; b < n / 32; b++) gq_quant_block_neon(x + b * 32, xq + b * 32, dx + b, xs + 2 * b);
 #else
     gq_quant_act_ref(x, n, xq, dx, xs);
 #endif
@@ -3860,7 +3904,318 @@ static void gq_r16_rows(int t, float *y, int ystride, const uint8_t *grp, const 
     }
 }
 #endif
-#if defined(GQ_VNNI512) || defined(GQ_R16_AVX2)
+#ifdef GQ_R16_NEON
+/* The same forms on NEON (AArch64 with the dot product: Apple M1 and later, Snapdragon X, Graviton 2
+ * and later). A quad's 64 bytes are four registers of four rows each (byte 4 r + k: element k of row
+ * r); sdot by lane multiplies one of them with the activation's quad, broadcast from its register.
+ * As on AVX2, a group's 16 rows go as two halves of eight, both halves of a block one after the other,
+ * and up to four activation rows a pass. The products are signed (sdot): the codes up to 63 as they
+ * are, with the bias back from the activation's sums where the type has one, and Q8_0's bytes and the
+ * IQ4 lookups as their signed values, which is the AVX2 kernels' path without VNNI. The int32 sums are
+ * the same integers, and every float step is the AVX2 kernels' in the same order, so a row's result
+ * is theirs to the bit (tests/test_gq_r16 checks both against the scalar reference). */
+#define GQ_R16N_ARGS float *y, int ystride, const uint8_t *grp, const int8_t *xq, const float *dx, const int32_t *xs, int I, const int S
+#define GQ_R16N_FN static inline __attribute__((always_inline)) void
+/* eight f16, eight u8 and eight s8 as two vectors of floats */
+static inline void gq_r16n_d8(float32x4_t *v, const uint8_t *p) {
+    const float16x8_t h = vreinterpretq_f16_u8(vld1q_u8(p));
+    v[0] = vcvt_f32_f16(vget_low_f16(h)); v[1] = vcvt_high_f32_f16(h);
+}
+static inline void gq_r16n_u8f(float32x4_t *v, const uint8x8_t b) {
+    const uint16x8_t w = vmovl_u8(b);
+    v[0] = vcvtq_f32_u32(vmovl_u16(vget_low_u16(w))); v[1] = vcvtq_f32_u32(vmovl_high_u16(w));
+}
+static inline void gq_r16n_s8f(float32x4_t *v, const uint8_t *p) {
+    const int16x8_t w = vmovl_s8(vld1_s8((const int8_t *)p));
+    v[0] = vcvtq_f32_s32(vmovl_s16(vget_low_s16(w))); v[1] = vcvtq_f32_s32(vmovl_high_s16(w));
+}
+static inline void gq_r16n_mul2(float32x4_t *v, const float32x4_t *d) { v[0] = vmulq_f32(d[0], v[0]); v[1] = vmulq_f32(d[1], v[1]); }
+#define GQ_R16N_S8(u) vreinterpretq_s8_u8(u)
+/* quad j of the half's codes c[j][0..1] (rows 0-3 and 4-7) times lane l of xv */
+#define GQ_R16N_DQ(p, c, j, xv, l) { (p)[0] = vdotq_laneq_s32((p)[0], (c)[j][0], xv, l); (p)[1] = vdotq_laneq_s32((p)[1], (c)[j][1], xv, l); }
+/* the int32 sums of quads j0 .. j0 + 3, lanes 0 .. 3 of xv */
+#define GQ_R16N_DOT4(p, c, j0, xv) { (p)[0] = (p)[1] = vdupq_n_s32(0); GQ_R16N_DQ(p, c, (j0), xv, 0) GQ_R16N_DQ(p, c, (j0) + 1, xv, 1) \
+        GQ_R16N_DQ(p, c, (j0) + 2, xv, 2) GQ_R16N_DQ(p, c, (j0) + 3, xv, 3) }
+#define GQ_R16N_DOT8(p, c, x0, x1) { GQ_R16N_DOT4(p, c, 0, x0) GQ_R16N_DQ(p, c, 4, x1, 0) GQ_R16N_DQ(p, c, 5, x1, 1) \
+        GQ_R16N_DQ(p, c, 6, x1, 2) GQ_R16N_DQ(p, c, 7, x1, 3) }
+/* GQ_R16H_ACC32 and GQ_R16H_ACC16, four rows a vector */
+#define GQ_R16N_ACC32(c, sv, MIN, nv, BIAS) \
+    for (int s = 0; s < S; s++) { \
+        const int8_t *xb_ = xq + (int64_t)s * I + 32 * (int64_t)g32; \
+        const int8x16_t x0_ = vld1q_s8(xb_), x1_ = vld1q_s8(xb_ + 16); \
+        int32x4_t p_[2]; GQ_R16N_DOT8(p_, c, x0_, x1_) \
+        const int32_t *x16_ = xs + (int64_t)s * (I / 16) + 2 * (int64_t)g32; const int32_t x32_ = x16_[0] + x16_[1]; \
+        const float d_ = dx[(int64_t)s * (I / 32) + g32]; \
+        for (int q_ = 0; q_ < 2; q_++) { \
+            int32x4_t pq_ = p_[q_]; \
+            if ((BIAS) != 0) pq_ = vsubq_s32(pq_, vdupq_n_s32((BIAS) * x32_)); \
+            acc[s][q_] = vfmaq_f32(acc[s][q_], vcvtq_f32_s32(pq_), vmulq_n_f32((sv)[q_], d_)); \
+            if (MIN) acc[s][q_] = vfmsq_f32(acc[s][q_], (nv)[q_], vdupq_n_f32(d_ * (float)x32_)); \
+        } \
+    }
+#define GQ_R16N_ACC16(c, sv0, sv1, BIAS) \
+    for (int s = 0; s < S; s++) { \
+        const int8_t *xb_ = xq + (int64_t)s * I + 32 * (int64_t)g32; \
+        const int8x16_t x0_ = vld1q_s8(xb_), x1_ = vld1q_s8(xb_ + 16); \
+        int32x4_t p0_[2], p1_[2]; GQ_R16N_DOT4(p0_, c, 0, x0_) GQ_R16N_DOT4(p1_, c, 4, x1_) \
+        const int32_t *x16_ = xs + (int64_t)s * (I / 16) + 2 * (int64_t)g32; \
+        const float d_ = dx[(int64_t)s * (I / 32) + g32]; \
+        for (int q_ = 0; q_ < 2; q_++) { \
+            const int32x4_t a_ = vsubq_s32(p0_[q_], vdupq_n_s32((BIAS) * x16_[0])), b_ = vsubq_s32(p1_[q_], vdupq_n_s32((BIAS) * x16_[1])); \
+            const float32x4_t t_ = vfmaq_f32(vmulq_f32(vcvtq_f32_s32(a_), (sv0)[q_]), vcvtq_f32_s32(b_), (sv1)[q_]); \
+            acc[s][q_] = vfmaq_f32(acc[s][q_], t_, vdupq_n_f32(d_)); \
+        } \
+    }
+#define GQ_R16N_ZERO2 float32x4_t accs[2][4][2]; \
+    for (int h_ = 0; h_ < 2; h_++) for (int s = 0; s < S; s++) accs[h_][s][0] = accs[h_][s][1] = vdupq_n_f32(0.f);
+#define GQ_R16N_STORE2 for (int h_ = 0; h_ < 2; h_++) for (int s = 0; s < S; s++) { \
+        vst1q_f32(y + (int64_t)s * ystride + 8 * h_, accs[h_][s][0]); vst1q_f32(y + (int64_t)s * ystride + 8 * h_ + 4, accs[h_][s][1]); }
+/* bit `bit` of each byte of the codes' high-bit plane at p, as `val` where set */
+#define GQ_R16N_HB(p, bit, val) vandq_u8(vtstq_u8(vld1q_u8(p), (bit)), (val))
+GQ_R16N_FN gq_r16n_q2_0(GQ_R16N_ARGS) {
+    const uint8x16_t m3 = vdupq_n_u8(3);
+    GQ_R16N_ZERO2
+    for (int b = 0; b < I / 64; b++) {
+        const uint8_t *o = grp + (int64_t)b * 288;
+        for (int h = 0; h < 2; h++) { float32x4_t (*acc)[2] = accs[h];   /* both halves of the block, one after the other */
+        float32x4_t dv[2]; gq_r16n_d8(dv, o + 16 * h);
+        for (int hf = 0; hf < 2; hf++) {
+            const int g32 = 2 * b + hf; int8x16_t c[8][2];
+            for (int G = 0; G < 2; G++) for (int q = 0; q < 2; q++) {
+                const uint8x16_t v = vld1q_u8(o + 32 + 64 * (2 * hf + G) + 32 * h + 16 * q);
+                c[4 * G][q] = GQ_R16N_S8(vandq_u8(v, m3));
+                c[4 * G + 1][q] = GQ_R16N_S8(vandq_u8(vshrq_n_u8(v, 2), m3));
+                c[4 * G + 2][q] = GQ_R16N_S8(vandq_u8(vshrq_n_u8(v, 4), m3));
+                c[4 * G + 3][q] = GQ_R16N_S8(vshrq_n_u8(v, 6));
+            }
+            GQ_R16N_ACC32(c, dv, 0, dv, 1)
+        }
+    } }
+    GQ_R16N_STORE2
+}
+GQ_R16N_FN gq_r16n_q45_k(GQ_R16N_ARGS, const int five) {
+    const int gb = five ? 2880 : 2368, qo = five ? 832 : 320;
+    const uint8x16_t m4 = vdupq_n_u8(0x0F), sixteen = vdupq_n_u8(16);
+    GQ_R16N_ZERO2
+    for (int b = 0; b < I / 256; b++) {
+        const uint8_t *o = grp + (int64_t)b * gb;
+        for (int h = 0; h < 2; h++) { float32x4_t (*acc)[2] = accs[h];   /* both halves of the block, one after the other */
+        float32x4_t dv[2], mv[2]; gq_r16n_d8(dv, o + 16 * h); gq_r16n_d8(mv, o + 32 + 16 * h);
+        for (int ib = 0; ib < 8; ib++) {
+            const int g32 = 8 * b + ib; int8x16_t c[8][2];
+            const uint8x16_t bit = vdupq_n_u8((uint8_t)(1u << ib));
+            for (int j = 0; j < 8; j++) for (int q = 0; q < 2; q++) {
+                const uint8x16_t v = vld1q_u8(o + qo + (8 * (ib >> 1) + j) * 64 + 32 * h + 16 * q);
+                uint8x16_t u = ib & 1 ? vshrq_n_u8(v, 4) : vandq_u8(v, m4);
+                if (five) u = vorrq_u8(u, GQ_R16N_HB(o + 320 + 64 * j + 32 * h + 16 * q, bit, sixteen));
+                c[j][q] = GQ_R16N_S8(u);
+            }
+            float32x4_t sv[2], nv[2];
+            gq_r16n_u8f(sv, vld1_u8(o + 64 + 16 * ib + 8 * h)); gq_r16n_mul2(sv, dv);
+            gq_r16n_u8f(nv, vld1_u8(o + 192 + 16 * ib + 8 * h)); gq_r16n_mul2(nv, mv);
+            GQ_R16N_ACC32(c, sv, 1, nv, 0)
+        }
+    } }
+    GQ_R16N_STORE2
+}
+GQ_R16N_FN gq_r16n_q4_k(GQ_R16N_ARGS) { gq_r16n_q45_k(y, ystride, grp, xq, dx, xs, I, S, 0); }
+GQ_R16N_FN gq_r16n_q5_k(GQ_R16N_ARGS) { gq_r16n_q45_k(y, ystride, grp, xq, dx, xs, I, S, 1); }
+GQ_R16N_FN gq_r16n_q6_k(GQ_R16N_ARGS) {
+    const uint8x16_t m4 = vdupq_n_u8(0x0F), m30 = vdupq_n_u8(0x30);
+    GQ_R16N_ZERO2
+    for (int b = 0; b < I / 256; b++) {
+        const uint8_t *o = grp + (int64_t)b * 3360;
+        for (int h = 0; h < 2; h++) { float32x4_t (*acc)[2] = accs[h];   /* both halves of the block, one after the other */
+        float32x4_t dv[2]; gq_r16n_d8(dv, o + 16 * h);
+        for (int ib = 0; ib < 8; ib++) {
+            const int g32 = 8 * b + ib, cc = ib >> 2, k = ib & 3; int8x16_t c[8][2];
+            for (int G = 0; G < 2; G++) for (int q = 0; q < 2; q++) {
+                const uint8x16_t hv = vld1q_u8(o + GQ_Q6R_HP(cc, k, G) + 32 * h + 16 * q);
+                const uint8x16_t hh[4] = { vshlq_n_u8(hv, 4), vshlq_n_u8(hv, 2), hv, vshrq_n_u8(hv, 2) };
+                for (int i = 0; i < 4; i++) {
+                    const int j = 4 * G + i;
+                    const uint8x16_t ql = vld1q_u8(o + GQ_Q6R_QL(2 * cc + (k & 1), j) + 32 * h + 16 * q);
+                    const uint8x16_t lo = k & 2 ? vshrq_n_u8(ql, 4) : vandq_u8(ql, m4);
+                    c[j][q] = GQ_R16N_S8(vorrq_u8(lo, vandq_u8(hh[i], m30)));
+                }
+            }
+            float32x4_t sv0[2], sv1[2];
+            gq_r16n_s8f(sv0, o + 32 + 32 * ib + 8 * h); gq_r16n_mul2(sv0, dv);
+            gq_r16n_s8f(sv1, o + 48 + 32 * ib + 8 * h); gq_r16n_mul2(sv1, dv);
+            GQ_R16N_ACC16(c, sv0, sv1, 32)
+        }
+    } }
+    GQ_R16N_STORE2
+}
+GQ_R16N_FN gq_r16n_q3_k(GQ_R16N_ARGS) {
+    const uint8x16_t m3 = vdupq_n_u8(3), four = vdupq_n_u8(4);
+    GQ_R16N_ZERO2
+    for (int b = 0; b < I / 256; b++) {
+        const uint8_t *o = grp + (int64_t)b * 1824;
+        for (int h = 0; h < 2; h++) { float32x4_t (*acc)[2] = accs[h];   /* both halves of the block, one after the other */
+        float32x4_t dv[2]; gq_r16n_d8(dv, o + 16 * h);
+        for (int ib = 0; ib < 8; ib++) {
+            const int g32 = 8 * b + ib; int8x16_t c[8][2];
+            const int8x16_t sh = vdupq_n_s8((int8_t)(-2 * (ib & 3)));   /* a right shift */
+            const uint8x16_t bit = vdupq_n_u8((uint8_t)(1u << ib));
+            for (int j = 0; j < 8; j++) for (int q = 0; q < 2; q++) {
+                const uint8x16_t v = vld1q_u8(o + GQ_Q3R_QS(ib >> 2, j) + 32 * h + 16 * q);
+                c[j][q] = GQ_R16N_S8(vaddq_u8(vandq_u8(vshlq_u8(v, sh), m3), GQ_R16N_HB(o + GQ_Q3R_HM(j) + 32 * h + 16 * q, bit, four)));
+            }
+            float32x4_t sv0[2], sv1[2];
+            gq_r16n_s8f(sv0, o + 32 + 32 * ib + 8 * h); gq_r16n_mul2(sv0, dv);
+            gq_r16n_s8f(sv1, o + 48 + 32 * ib + 8 * h); gq_r16n_mul2(sv1, dv);
+            GQ_R16N_ACC16(c, sv0, sv1, 4)
+        }
+    } }
+    GQ_R16N_STORE2
+}
+/* IQ4_XS, and IQ3_S and IQ3_XXS held as its layout: the values looked up signed */
+GQ_R16N_FN gq_r16n_iq4_xs_tab(GQ_R16N_ARGS, const void *values, const float dmul) {
+    const uint8x16_t m4 = vdupq_n_u8(0x0F); const int8x16_t tab = vld1q_s8((const int8_t *)values);
+    GQ_R16N_ZERO2
+    for (int b = 0; b < I / 256; b++) {
+        const uint8_t *o = grp + (int64_t)b * 2208;
+        for (int h = 0; h < 2; h++) { float32x4_t (*acc)[2] = accs[h];   /* both halves of the block, one after the other */
+        float32x4_t dv[2]; gq_r16n_d8(dv, o + 16 * h);
+        for (int ib = 0; ib < 8; ib++) {
+            const int g32 = 8 * b + ib; int8x16_t c[8][2];
+            for (int q = 0; q < 4; q++) for (int r = 0; r < 2; r++) {
+                const uint8x16_t v = vld1q_u8(o + 160 + (4 * ib + q) * 64 + 32 * h + 16 * r);
+                c[q][r] = vqtbl1q_s8(tab, vandq_u8(v, m4)); c[4 + q][r] = vqtbl1q_s8(tab, vshrq_n_u8(v, 4));
+            }
+            float32x4_t sv[2]; gq_r16n_s8f(sv, o + 32 + 16 * ib + 8 * h); gq_r16n_mul2(sv, dv);
+            if (dmul != 1.f) { sv[0] = vmulq_n_f32(sv[0], dmul); sv[1] = vmulq_n_f32(sv[1], dmul); }
+            GQ_R16N_ACC32(c, sv, 0, sv, 0)
+        }
+    } }
+    GQ_R16N_STORE2
+}
+GQ_R16N_FN gq_r16n_iq4_xs(GQ_R16N_ARGS) { gq_r16n_iq4_xs_tab(y, ystride, grp, xq, dx, xs, I, S, GGML_KVALUES_IQ4NL, 1.f); }
+GQ_R16N_FN gq_r16n_iq3_s(GQ_R16N_ARGS) { gq_r16n_iq4_xs_tab(y, ystride, grp, xq, dx, xs, I, S, GQ_IQ3S_CODES, 1.f); }
+GQ_R16N_FN gq_r16n_iq3_xxs(GQ_R16N_ARGS) { gq_r16n_iq4_xs_tab(y, ystride, grp, xq, dx, xs, I, S, GQ_IQ3XXS_CODES, 0.25f); }
+GQ_R16N_FN gq_r16n_q8_0(GQ_R16N_ARGS) {
+    const uint8x16_t flip = vdupq_n_u8(0x80);   /* the bytes back to w */
+    GQ_R16N_ZERO2
+    for (int b = 0; b < I / 32; b++) {
+        const uint8_t *o = grp + (int64_t)b * 544; const int g32 = b;
+        for (int h = 0; h < 2; h++) { float32x4_t (*acc)[2] = accs[h];   /* both halves of the block, one after the other */
+        float32x4_t dv[2]; gq_r16n_d8(dv, o + 16 * h);
+        int8x16_t c[8][2];
+        for (int j = 0; j < 8; j++) for (int q = 0; q < 2; q++) c[j][q] = GQ_R16N_S8(veorq_u8(vld1q_u8(o + 32 + 64 * j + 32 * h + 16 * q), flip));
+        GQ_R16N_ACC32(c, dv, 0, dv, 0)
+    } }
+    GQ_R16N_STORE2
+}
+/* Q4_0 (the nibbles, bias 8) and IQ4_NL (the nibbles looked up signed) */
+GQ_R16N_FN gq_r16n_q4_0_nl(GQ_R16N_ARGS, const int nl) {
+    const uint8x16_t m4 = vdupq_n_u8(0x0F); const int8x16_t tab = vld1q_s8(GGML_KVALUES_IQ4NL);
+    GQ_R16N_ZERO2
+    for (int b = 0; b < I / 32; b++) {
+        const uint8_t *o = grp + (int64_t)b * 288; const int g32 = b;
+        for (int h = 0; h < 2; h++) { float32x4_t (*acc)[2] = accs[h];   /* both halves of the block, one after the other */
+        float32x4_t dv[2]; gq_r16n_d8(dv, o + 16 * h);
+        int8x16_t c[8][2];
+        for (int q = 0; q < 4; q++) for (int r = 0; r < 2; r++) {
+            const uint8x16_t v = vld1q_u8(o + 32 + 64 * q + 32 * h + 16 * r);
+            const uint8x16_t lo = vandq_u8(v, m4), hi = vshrq_n_u8(v, 4);
+            c[q][r] = nl ? vqtbl1q_s8(tab, lo) : GQ_R16N_S8(lo); c[4 + q][r] = nl ? vqtbl1q_s8(tab, hi) : GQ_R16N_S8(hi);
+        }
+        if (nl) { GQ_R16N_ACC32(c, dv, 0, dv, 0) } else { GQ_R16N_ACC32(c, dv, 0, dv, 8) }
+    } }
+    GQ_R16N_STORE2
+}
+GQ_R16N_FN gq_r16n_q4_0(GQ_R16N_ARGS) { gq_r16n_q4_0_nl(y, ystride, grp, xq, dx, xs, I, S, 0); }
+GQ_R16N_FN gq_r16n_iq4_nl(GQ_R16N_ARGS) { gq_r16n_q4_0_nl(y, ystride, grp, xq, dx, xs, I, S, 1); }
+GQ_R16N_FN gq_r16n_q2_k(GQ_R16N_ARGS) {
+    const uint8x16_t m3 = vdupq_n_u8(3); const uint8x8_t m4 = vdup_n_u8(0x0F);
+    GQ_R16N_ZERO2
+    for (int b = 0; b < I / 256; b++) {
+        const uint8_t *o = grp + (int64_t)b * 1344;
+        for (int h = 0; h < 2; h++) { float32x4_t (*acc)[2] = accs[h];   /* both halves of the block, one after the other */
+        float32x4_t dv[2], mv[2]; gq_r16n_d8(dv, o + 16 * h); gq_r16n_d8(mv, o + 32 + 16 * h);
+        for (int ib = 0; ib < 8; ib++) {
+            const int g32 = 8 * b + ib; int8x16_t c[8][2];
+            for (int G = 0; G < 2; G++) for (int q = 0; q < 2; q++) {
+                const uint8x16_t v = vld1q_u8(o + 320 + 64 * (2 * ib + G) + 32 * h + 16 * q);
+                c[4 * G][q] = GQ_R16N_S8(vandq_u8(v, m3));
+                c[4 * G + 1][q] = GQ_R16N_S8(vandq_u8(vshrq_n_u8(v, 2), m3));
+                c[4 * G + 2][q] = GQ_R16N_S8(vandq_u8(vshrq_n_u8(v, 4), m3));
+                c[4 * G + 3][q] = GQ_R16N_S8(vshrq_n_u8(v, 6));
+            }
+            const uint8x8_t sm0 = vld1_u8(o + 64 + 32 * ib + 8 * h), sm1 = vld1_u8(o + 80 + 32 * ib + 8 * h);
+            float32x4_t sv0[2], sv1[2], nv0[2], nv1[2];
+            gq_r16n_u8f(sv0, vand_u8(sm0, m4)); gq_r16n_mul2(sv0, dv);
+            gq_r16n_u8f(sv1, vand_u8(sm1, m4)); gq_r16n_mul2(sv1, dv);
+            gq_r16n_u8f(nv0, vshr_n_u8(sm0, 4)); gq_r16n_mul2(nv0, mv);
+            gq_r16n_u8f(nv1, vshr_n_u8(sm1, 4)); gq_r16n_mul2(nv1, mv);
+            for (int s = 0; s < S; s++) {
+                const int8_t *xb_ = xq + (int64_t)s * I + 32 * (int64_t)g32;
+                const int8x16_t x0_ = vld1q_s8(xb_), x1_ = vld1q_s8(xb_ + 16);
+                int32x4_t p0_[2], p1_[2]; GQ_R16N_DOT4(p0_, c, 0, x0_) GQ_R16N_DOT4(p1_, c, 4, x1_)
+                const int32_t *x16 = xs + (int64_t)s * (I / 16) + 2 * (int64_t)g32;
+                const float32x4_t dd = vdupq_n_f32(dx[(int64_t)s * (I / 32) + g32]);
+                for (int q = 0; q < 2; q++) {
+                    const float32x4_t t = vfmaq_f32(vmulq_f32(vcvtq_f32_s32(p0_[q]), sv0[q]), vcvtq_f32_s32(p1_[q]), sv1[q]);
+                    const float32x4_t u = vfmaq_f32(vmulq_f32(nv0[q], vdupq_n_f32((float)x16[0])), nv1[q], vdupq_n_f32((float)x16[1]));
+                    acc[s][q] = vfmsq_f32(vfmaq_f32(acc[s][q], t, dd), u, dd);
+                }
+            }
+        }
+    } }
+    GQ_R16N_STORE2
+}
+#define GQ_R16N_N(FN) do { switch (n) { \
+        case 1: FN(ys, ystride, grp, xq, dx, xs, I, 1); break; case 2: FN(ys, ystride, grp, xq, dx, xs, I, 2); break; \
+        case 3: FN(ys, ystride, grp, xq, dx, xs, I, 3); break; default: FN(ys, ystride, grp, xq, dx, xs, I, 4); break; } } while (0)
+/* every type's rows in a function of its own, as on x86 */
+#define GQ_R16N_ROWS_FN(FN) static __attribute__((noinline)) void FN##_rows(float *ys, int ystride, const uint8_t *grp, const int8_t *xq, \
+        const float *dx, const int32_t *xs, int I, int n) { GQ_R16N_N(FN); }
+GQ_R16N_ROWS_FN(gq_r16n_iq3_s)
+GQ_R16N_ROWS_FN(gq_r16n_iq3_xxs)
+GQ_R16N_ROWS_FN(gq_r16n_iq4_nl)
+GQ_R16N_ROWS_FN(gq_r16n_iq4_xs)
+GQ_R16N_ROWS_FN(gq_r16n_q2_0)
+GQ_R16N_ROWS_FN(gq_r16n_q2_k)
+GQ_R16N_ROWS_FN(gq_r16n_q3_k)
+GQ_R16N_ROWS_FN(gq_r16n_q4_0)
+GQ_R16N_ROWS_FN(gq_r16n_q4_k)
+GQ_R16N_ROWS_FN(gq_r16n_q5_k)
+GQ_R16N_ROWS_FN(gq_r16n_q6_k)
+GQ_R16N_ROWS_FN(gq_r16n_q8_0)
+/* a form with no NEON kernel (gq_r16_kernel; no engine makes one here): its group as the file's rows */
+static __attribute__((noinline)) void gq_r16n_unpacked_rows(int t, float *y, int ystride, const uint8_t *grp, const gq_act *a, int I) {
+    const int base = gq_r16_base(t); const int64_t rb = gq_row_bytes(base, I);
+    uint8_t *rows = rb > 0 ? (uint8_t *)malloc((size_t)rb * 16) : NULL;
+    if (!rows) abort();
+    gq_r16_unpack(t, rows, grp, 16, I);
+    for (int r = 0; r < 16; r++) gq_row_all(y + r, ystride, a, rows + (int64_t)r * rb, base, I);
+    free(rows);
+}
+static void gq_r16_rows(int t, float *y, int ystride, const uint8_t *grp, const gq_act *a, int I) {
+    if (!gq_r16_kernel(t)) { gq_r16n_unpacked_rows(t, y, ystride, grp, a, I); return; }
+    for (int s0 = 0; s0 < a->S; s0 += 4) {
+        const int n = a->S - s0 < 4 ? a->S - s0 : 4;
+        float *ys = y + (int64_t)s0 * ystride; const int8_t *xq = a->q + (int64_t)s0 * I;
+        const float *dx = a->d + (int64_t)s0 * (I / 32); const int32_t *xs = a->s + (int64_t)s0 * (I / 16);
+        switch (t) {
+        case GQ_Q2_0_R16: gq_r16n_q2_0_rows(ys, ystride, grp, xq, dx, xs, I, n); break;
+        case GQ_Q4_K_R16: gq_r16n_q4_k_rows(ys, ystride, grp, xq, dx, xs, I, n); break;
+        case GQ_Q5_K_R16: gq_r16n_q5_k_rows(ys, ystride, grp, xq, dx, xs, I, n); break;
+        case GQ_Q6_K_R16: gq_r16n_q6_k_rows(ys, ystride, grp, xq, dx, xs, I, n); break;
+        case GQ_Q3_K_R16: gq_r16n_q3_k_rows(ys, ystride, grp, xq, dx, xs, I, n); break;
+        case GQ_IQ4_XS_R16: gq_r16n_iq4_xs_rows(ys, ystride, grp, xq, dx, xs, I, n); break;
+        case GQ_Q8_0_R16: gq_r16n_q8_0_rows(ys, ystride, grp, xq, dx, xs, I, n); break;
+        case GQ_Q4_0_R16: gq_r16n_q4_0_rows(ys, ystride, grp, xq, dx, xs, I, n); break;
+        case GQ_IQ4_NL_R16: gq_r16n_iq4_nl_rows(ys, ystride, grp, xq, dx, xs, I, n); break;
+        case GQ_IQ3_S_R16: gq_r16n_iq3_s_rows(ys, ystride, grp, xq, dx, xs, I, n); break;
+        case GQ_IQ3_XXS_R16: gq_r16n_iq3_xxs_rows(ys, ystride, grp, xq, dx, xs, I, n); break;
+        case GQ_Q2_K_R16: gq_r16n_q2_k_rows(ys, ystride, grp, xq, dx, xs, I, n); break;
+        }
+    }
+}
+#endif
+#if defined(GQ_VNNI512) || defined(GQ_R16_AVX2) || defined(GQ_R16_NEON)
 #define GQ_R16_ON 1   /* the interleaved forms have kernels in this build: the engine may make them */
 #endif
 /* ---- File rows eight at a time (gq_rows_f8) ---------------------------------------
@@ -4415,6 +4770,16 @@ static void gq_tile16_pack(uint8_t *tile, const uint8_t *W, int64_t rb, int t, i
  * interleaved W holds whole groups of 16 rows; O may stop inside the last one (a caller
  * reading the first O rows of a matrix packed whole, an unpadded vocabulary): that group
  * goes through a buffer of its own. */
+#ifdef GQ_R16_ON
+/* GQ_R16_DECODE=dynamic: a decode's groups handed out one at a time too (on a CPU whose cores differ
+ * in speed, as Apple's two tiers do), not split evenly up front; a group is one thread's either way,
+ * so the bits do not change. Read once. */
+static inline int gq_r16_decode_dynamic(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("GQ_R16_DECODE"); v = e && !strcmp(e, "dynamic"); }
+    return v;
+}
+#endif
 static void gq_matmul_act(float *y, const gq_act *a, const uint8_t *W, int t, int O) {
     const int I = a->I; const int64_t rb = gq_row_bytes(t, I);
 #ifdef GQ_R16_ON
@@ -4422,8 +4787,8 @@ static void gq_matmul_act(float *y, const gq_act *a, const uint8_t *W, int t, in
         const int G = O / 16, tail = O % 16;
         /* a prompt's rows: groups handed out one at a time, so the fast cores of a hybrid CPU
          * (an i5-13500's P and E cores) do not wait on the slow ones; a group is still one
-         * thread's, so the bits do not change. Decode keeps the static split. */
-        if (a->S > GQ_FUSED_ROWS) {
+         * thread's, so the bits do not change. Decode keeps the static split (gq_r16_decode_dynamic). */
+        if (a->S > GQ_FUSED_ROWS || gq_r16_decode_dynamic()) {
             #pragma omp parallel for schedule(dynamic, 1)
             for (int g = 0; g < G; g++) gq_r16_rows(t, y + 16 * g, O, W + (int64_t)16 * g * rb, a, I);
         } else {
@@ -4483,7 +4848,7 @@ static void gq_matmul2_act(float *y1, const uint8_t *W1, int t1, float *y2, cons
 #ifdef GQ_R16_ON
     if (gq_r16_base(t1) >= 0 && gq_r16_base(t2) >= 0) {
         const int G = O / 16, tail = O % 16;
-        if (a->S > GQ_FUSED_ROWS) {
+        if (a->S > GQ_FUSED_ROWS || gq_r16_decode_dynamic()) {
             #pragma omp parallel for schedule(dynamic, 1)
             for (int g = 0; g < 2 * G; g++) {
                 if (g < G) gq_r16_rows(t1, y1 + 16 * g, O, W1 + (int64_t)16 * g * rb1, a, I);
