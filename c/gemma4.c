@@ -50,7 +50,7 @@
  *   GEMMA4_RING_SPARE  rows a sliding layer keeps past window + chunk (512): how far back into the
  *                      previous turn a served prompt can diverge and still reuse the state
  *   GEMMA4_DECODE_THREADS  the threads that write a token, one at a time (default all; served, the
- *                      engine tries fewer and keeps the fastest: team_tune)
+ *                      engine compares fewer, token by token, and keeps the fastest: team_tune)
  *   GEMMA4_KV_DIR      served: a directory for the state at the end of a prompt's system turn
  *                      (an agent's instructions and tools), written once and read back when a later
  *                      prompt begins with the same turn, so a new session does not read it again;
@@ -1346,15 +1346,19 @@ static void ple_inputs(Model *m, const int *ids, const float *emb, int n, float 
 /* ---- The decode team ----------------------------------------------------------------------
  * Reading a prompt is arithmetic and wants every core; writing a token is one pass over the
  * weights, bound by the memory, where the last cores can cost more than they bring: a Ryzen 7
- * 5800X3D wrote 7.2 tok/s with 6 threads and 6.2 with all 8 of its cores. No result depends on the
- * team's size (each group of rows is one thread's; the logits of a prompt read with 2 and with 4
- * threads are the same bits), so a single-row forward may use a smaller team than a block.
- * GEMMA4_DECODE_THREADS fixes it. Served without it, the engine times the full team, then one
- * thread fewer at a time, DEC_TUNE_TOKENS tokens each (their median), until a team is slower than
- * the best so far by 3% or half the team is reached, and keeps the fastest. */
+ * 5800X3D wrote 7.18 tok/s with 6 threads and 6.21 with all 8 of its cores. No result depends on
+ * the team's size (each group of rows is one thread's; the logits of a prompt read with 2 and with
+ * 4 threads are the same bits), so a single-row forward may use a smaller team than a block.
+ * GEMMA4_DECODE_THREADS fixes it. Served without it, the engine compares the best team so far (the
+ * full one at first) with one thread fewer, their tokens alternated so that whatever else the
+ * machine does at the time weighs on both alike (a virus scan after an install made one
+ * comparison of whole windows pick the slower team), DEC_TUNE_TOKENS tokens each, their medians;
+ * the smaller team wins when it is faster, and the next has one thread fewer again, past a team
+ * within 3% of the best (a step of one thread can be within the noise where two are not), until
+ * one is 3% slower or half the team is reached. */
 #define DEC_TUNE_TOKENS 8
-static int g_team_all = 1, g_team_dec = 1, g_tune_on, g_tune_k, g_tune_best_t;
-static double g_tune_s[DEC_TUNE_TOKENS], g_tune_best, g_tune_first;
+static int g_team_all = 1, g_team_dec = 1, g_tune_on, g_tune_best_t, g_tune_cand, g_tune_nb, g_tune_nc;
+static double g_tune_sb[DEC_TUNE_TOKENS], g_tune_sc[DEC_TUNE_TOKENS], g_tune_first;
 
 static void team_init(int served) {
 #ifdef _OPENMP
@@ -1362,7 +1366,7 @@ static void team_init(int served) {
 #endif
     const int fixed = env_int("GEMMA4_DECODE_THREADS", 0);
     if (fixed > 0) g_team_dec = fixed < g_team_all ? fixed : g_team_all;
-    else g_tune_on = served && g_team_all >= 4;
+    else if (served && g_team_all >= 4) { g_tune_on = 1; g_tune_best_t = g_team_all; g_tune_cand = g_team_all - 1; }
 }
 static void team_use(int n) {
 #ifdef _OPENMP
@@ -1371,25 +1375,49 @@ static void team_use(int n) {
     (void)n;
 #endif
 }
-/* one decode token's forward took dt seconds (served, while the team is being chosen) */
+static double median_of(double *v, int n) {
+    for (int i = 1; i < n; i++)
+        for (int j = i; j > 0 && v[j] < v[j - 1]; j--) { const double t = v[j]; v[j] = v[j - 1]; v[j - 1] = t; }
+    return n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+}
+/* one decode token's forward, with the team g_team_dec, took dt seconds (served, while choosing) */
 static void team_tune(double dt) {
     if (!g_tune_on) return;
-    g_tune_s[g_tune_k++] = dt;
-    if (g_tune_k < DEC_TUNE_TOKENS) return;
-    g_tune_k = 0;
-    for (int i = 1; i < DEC_TUNE_TOKENS; i++)   /* the median of the window */
-        for (int j = i; j > 0 && g_tune_s[j] < g_tune_s[j - 1]; j--) { const double t = g_tune_s[j]; g_tune_s[j] = g_tune_s[j - 1]; g_tune_s[j - 1] = t; }
-    const double med = 0.5 * (g_tune_s[DEC_TUNE_TOKENS / 2 - 1] + g_tune_s[DEC_TUNE_TOKENS / 2]);
-    const int t = g_team_dec, floor_t = g_team_all / 2 > 2 ? g_team_all / 2 : 2;
-    if (g_tune_best == 0) { g_tune_first = med; g_tune_best = med; g_tune_best_t = t; }
-    else if (med < g_tune_best) { g_tune_best = med; g_tune_best_t = t; }
-    /* on while a team is not clearly slower than the best so far: a step of one thread can be
-     * within the noise where two are not */
-    if (med < 1.03 * g_tune_best && t - 1 >= floor_t) { g_team_dec = t - 1; return; }
+    if (g_team_dec == g_tune_best_t) { if (g_tune_nb < DEC_TUNE_TOKENS) g_tune_sb[g_tune_nb++] = dt; }
+    else if (g_tune_nc < DEC_TUNE_TOKENS) g_tune_sc[g_tune_nc++] = dt;
+    if (g_tune_nb < DEC_TUNE_TOKENS || g_tune_nc < DEC_TUNE_TOKENS) {   /* the two teams in turn */
+        g_team_dec = g_team_dec == g_tune_best_t ? g_tune_cand : g_tune_best_t;
+        return;
+    }
+    const double mb = median_of(g_tune_sb, DEC_TUNE_TOKENS), mc = median_of(g_tune_sc, DEC_TUNE_TOKENS);
+    if (g_tune_first == 0) g_tune_first = mb;
+    const int floor_t = g_team_all / 2 > 2 ? g_team_all / 2 : 2;
+    g_tune_nb = g_tune_nc = 0;
+    if (mc < mb) g_tune_best_t = g_tune_cand;   /* the smaller team is faster: it is the best now */
+    if (mc < 1.03 * mb && g_tune_cand - 1 >= floor_t) {
+        g_tune_cand--;
+        g_team_dec = g_tune_best_t;
+        return;
+    }
     g_team_dec = g_tune_best_t; g_tune_on = 0;
     fprintf(stderr, "[gemma4] writing with %d threads of %d: %.0f ms a token (with %d: %.0f ms)\n",
-            g_team_dec, g_team_all, 1e3 * g_tune_best, g_team_all, 1e3 * g_tune_first);
+            g_team_dec, g_team_all, 1e3 * (mc < mb ? mc : mb), g_team_all, 1e3 * g_tune_first);
 }
+
+#ifdef _WIN32
+/* Windows 11 slows down ("EcoQoS": a lower clock, the efficiency cores) a process it judges to be
+ * in the background, and the engine, started without a window by the gateway, is one. Opted out,
+ * as Windows allows any process to (SetProcessInformation, ProcessPowerThrottling; looked up, so
+ * an older Windows without it simply skips this). */
+static void win_no_throttle(void) {
+    typedef BOOL (WINAPI *set_info_fn)(HANDLE, int, LPVOID, DWORD);
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    set_info_fn f = k32 ? (set_info_fn)(void *)GetProcAddress(k32, "SetProcessInformation") : NULL;
+    if (!f) return;
+    struct { ULONG version, control, state; } st = { 1, 0x1, 0 };   /* EXECUTION_SPEED: never throttled */
+    f(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &st, sizeof(st));
+}
+#endif
 
 static void forward(Model *m, const int *ids, int n, float *logits, int all_rows) {
     const Cfg *c = &m->c;
@@ -1710,6 +1738,9 @@ static int is_dir(const char *path) {
 int main(int argc, char **argv) {
     coli_omp_tune_threads("gemma4");
     team_init(env_int("SERVE", 0) != 0);
+#ifdef _WIN32
+    win_no_throttle();
+#endif
     const char *dir = getenv("SNAP");
     const char *ids_text = NULL, *prompt = NULL;
     int ngen = 32;
