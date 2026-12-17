@@ -49,6 +49,8 @@
  *   SERVE=1            the gateway's protocol on stdin/stdout (coli serve), CTX the context
  *   GEMMA4_RING_SPARE  rows a sliding layer keeps past window + chunk (512): how far back into the
  *                      previous turn a served prompt can diverge and still reuse the state
+ *   GEMMA4_DECODE_THREADS  the threads that write a token, one at a time (default all; served, the
+ *                      engine tries fewer and keeps the fastest: team_tune)
  *   GEMMA4_KV_DIR      served: a directory for the state at the end of a prompt's system turn
  *                      (an agent's instructions and tools), written once and read back when a later
  *                      prompt begins with the same turn, so a new session does not read it again;
@@ -1341,8 +1343,57 @@ static void ple_inputs(Model *m, const int *ids, const float *emb, int n, float 
 
 /* One block of n tokens (n <= chunk) at m->pos. logits: NULL, or [n, V] when all_rows, else [V]
  * for the last row. */
+/* ---- The decode team ----------------------------------------------------------------------
+ * Reading a prompt is arithmetic and wants every core; writing a token is one pass over the
+ * weights, bound by the memory, where the last cores can cost more than they bring: a Ryzen 7
+ * 5800X3D wrote 7.2 tok/s with 6 threads and 6.2 with all 8 of its cores. No result depends on the
+ * team's size (each group of rows is one thread's; the logits of a prompt read with 2 and with 4
+ * threads are the same bits), so a single-row forward may use a smaller team than a block.
+ * GEMMA4_DECODE_THREADS fixes it. Served without it, the engine times the full team, then one
+ * thread fewer at a time, DEC_TUNE_TOKENS tokens each (their median), until a team is slower than
+ * the best so far by 3% or half the team is reached, and keeps the fastest. */
+#define DEC_TUNE_TOKENS 8
+static int g_team_all = 1, g_team_dec = 1, g_tune_on, g_tune_k, g_tune_best_t;
+static double g_tune_s[DEC_TUNE_TOKENS], g_tune_best, g_tune_first;
+
+static void team_init(int served) {
+#ifdef _OPENMP
+    g_team_all = g_team_dec = omp_get_max_threads();
+#endif
+    const int fixed = env_int("GEMMA4_DECODE_THREADS", 0);
+    if (fixed > 0) g_team_dec = fixed < g_team_all ? fixed : g_team_all;
+    else g_tune_on = served && g_team_all >= 4;
+}
+static void team_use(int n) {
+#ifdef _OPENMP
+    omp_set_num_threads(n == 1 ? g_team_dec : g_team_all);
+#else
+    (void)n;
+#endif
+}
+/* one decode token's forward took dt seconds (served, while the team is being chosen) */
+static void team_tune(double dt) {
+    if (!g_tune_on) return;
+    g_tune_s[g_tune_k++] = dt;
+    if (g_tune_k < DEC_TUNE_TOKENS) return;
+    g_tune_k = 0;
+    for (int i = 1; i < DEC_TUNE_TOKENS; i++)   /* the median of the window */
+        for (int j = i; j > 0 && g_tune_s[j] < g_tune_s[j - 1]; j--) { const double t = g_tune_s[j]; g_tune_s[j] = g_tune_s[j - 1]; g_tune_s[j - 1] = t; }
+    const double med = 0.5 * (g_tune_s[DEC_TUNE_TOKENS / 2 - 1] + g_tune_s[DEC_TUNE_TOKENS / 2]);
+    const int t = g_team_dec, floor_t = g_team_all / 2 > 2 ? g_team_all / 2 : 2;
+    if (g_tune_best == 0) { g_tune_first = med; g_tune_best = med; g_tune_best_t = t; }
+    else if (med < g_tune_best) { g_tune_best = med; g_tune_best_t = t; }
+    /* on while a team is not clearly slower than the best so far: a step of one thread can be
+     * within the noise where two are not */
+    if (med < 1.03 * g_tune_best && t - 1 >= floor_t) { g_team_dec = t - 1; return; }
+    g_team_dec = g_tune_best_t; g_tune_on = 0;
+    fprintf(stderr, "[gemma4] writing with %d threads of %d: %.0f ms a token (with %d: %.0f ms)\n",
+            g_team_dec, g_team_all, 1e3 * g_tune_best, g_team_all, 1e3 * g_tune_first);
+}
+
 static void forward(Model *m, const int *ids, int n, float *logits, int all_rows) {
     const Cfg *c = &m->c;
+    team_use(n);
     const int H = c->hidden, L = c->n_layers, P = c->ple;
     if (n > m->chunk) { fprintf(stderr, "[gemma4] a block of %d rows past the chunk %d\n", n, m->chunk); exit(1); }
     if (m->pos + n > m->ctx) { fprintf(stderr, "[gemma4] context full (%d + %d > %d)\n", m->pos, n, m->ctx); exit(1); }
@@ -1608,7 +1659,9 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
                 coli_serve_command_dispose(&control);
             }
             if (cancelled || done_early || emitted >= budget) break;
+            const double tf = now_s();
             forward(m, &token, 1, logits, 0);
+            team_tune(now_s() - tf);
         }
         if (cancelled) {
             coli_serve_write_error(stdout, cmd.id, "CANCELLED");
@@ -1656,6 +1709,7 @@ static int is_dir(const char *path) {
 
 int main(int argc, char **argv) {
     coli_omp_tune_threads("gemma4");
+    team_init(env_int("SERVE", 0) != 0);
     const char *dir = getenv("SNAP");
     const char *ids_text = NULL, *prompt = NULL;
     int ngen = 32;
