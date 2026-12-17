@@ -1586,6 +1586,20 @@ static int sample(const float *logits, int vocab, float temperature, float top_p
  * at once. */
 static int g_chan_open = -1, g_chan_close = -1, g_think_budget;
 
+/* A turn caught in a loop: its last 3 p tokens the same p tokens three times over, for a period p
+ * of LOOP_MIN to LOOP_MAX tokens. MedGemma 2 E4B, its reasoning cut by the budget, once wrote the
+ * same three sentences again and again until the client's 2,048 tokens ran out; the engine ends
+ * such a turn as if the model had (GEMMA4_LOOP_STOP=0 lets it run). */
+#define LOOP_MIN 16
+#define LOOP_MAX 256
+static int turn_loops(const int *g, int n) {
+    for (int p = LOOP_MIN; p <= LOOP_MAX && 3 * p <= n; p++)
+        if (g[n - 1] == g[n - 1 - p] && !memcmp(g + n - p, g + n - 2 * p, (size_t)p * sizeof(int)) &&
+            !memcmp(g + n - 2 * p, g + n - 3 * p, (size_t)p * sizeof(int)))
+            return p;
+    return 0;
+}
+
 static const ColiServeWireProfile g4_wire = {
     .max_header_bytes = 511,
     .max_payload_bytes = 1u << 26,
@@ -1686,7 +1700,9 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
         } else prefill(m, ids + keep, n_prompt - keep, logits, NULL);
         if (from_disk) fprintf(stderr, "[gemma4] system turn: %d tokens read back from disk in %.2f s\n", sys_end, snap_s);
         const double prefill_s = now_s() - t_prefill;
-        int emitted = 0, limited = 1, cancelled = 0, done_early = 0, in_thought = 0, thought_n = 0, cut = 0;
+        int emitted = 0, limited = 1, cancelled = 0, done_early = 0, in_thought = 0, thought_n = 0, cut = 0, looped = 0;
+        int *gen = xmalloc((size_t)budget * sizeof(int), "turn tokens");
+        const int loop_stop = env_int("GEMMA4_LOOP_STOP", 1);
         while (emitted < budget && !cancelled && !done_early) {
             int token = sample(logits, c->vocab, cmd.temperature, cmd.top_p);
             if (in_thought && g_think_budget > 0 && thought_n >= g_think_budget) { token = g_chan_close; cut = 1; }
@@ -1698,7 +1714,8 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
             if (stop) { limited = 0; break; }
             const int written = tok_decode(tokenizer, &token, 1, piece, (int)sizeof(piece));
             if (written > 0) coli_serve_write_data(stdout, cmd.id, piece, (size_t)written);
-            emitted++;
+            gen[emitted++] = token;
+            if (loop_stop && (looped = turn_loops(gen, emitted)) > 0) { limited = 0; break; }
             while (coli_serve_stdin_ready()) {
                 ColiServeCommand control;
                 ColiServeReadResult inner = coli_serve_read_command(stdin, &g4_wire, &control);
@@ -1713,6 +1730,7 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
             forward(m, &token, 1, logits, 0);
             team_tune(now_s() - tf);
         }
+        free(gen);
         if (cancelled) {
             coli_serve_write_error(stdout, cmd.id, "CANCELLED");
             coli_serve_command_dispose(&cmd);
@@ -1722,9 +1740,10 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
         {   /* one line a request in the server's log: counts and times, no text */
             const double gen_s = wall - prefill_s - (t_prefill - started);
             fprintf(stderr, "[gemma4] request: %d prompt tokens, %d reused, read in %.1f s (%.1f tok/s); "
-                    "%d generated (%d reasoning%s) in %.1f s (%.1f tok/s)\n", n_prompt, keep, prefill_s,
+                    "%d generated (%d reasoning%s%s) in %.1f s (%.1f tok/s)\n", n_prompt, keep, prefill_s,
                     prefill_s > 0 ? (n_prompt - keep) / prefill_s : 0.0, emitted, thought_n,
-                    cut ? ", cut at GEMMA4_THINK_BUDGET" : "", gen_s, gen_s > 0 ? emitted / gen_s : 0.0);
+                    cut ? ", cut at GEMMA4_THINK_BUDGET" : "", looped ? ", stopped in a loop" : "",
+                    gen_s, gen_s > 0 ? emitted / gen_s : 0.0);
             fflush(stderr);
         }
         const uint64_t th = m->e_hits - hits0, tm = m->e_miss - miss0;
