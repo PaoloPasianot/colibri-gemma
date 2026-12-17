@@ -51,6 +51,8 @@
  *                      previous turn a served prompt can diverge and still reuse the state
  *   GEMMA4_DECODE_THREADS  the threads that write a token, one at a time (default all; served, the
  *                      engine compares fewer, in blocks of tokens, and keeps the fastest: team_tune)
+ *   GEMMA4_THINK_BUDGET  served: the reasoning tokens a turn may write before the engine closes the
+ *                      thought for the model (512; 0: no limit)
  *   GEMMA4_KV_DIR      served: a directory for the state at the end of a prompt's system turn
  *                      (an agent's instructions and tools), written once and read back when a later
  *                      prompt begins with the same turn, so a new session does not read it again;
@@ -1576,6 +1578,14 @@ static int sample(const float *logits, int vocab, float temperature, float top_p
  * conversation at a time: a turn whose prompt begins with the ids the state holds reads only what
  * is new, and one that leaves it further back goes back there when the sliding rings still hold
  * what that position needs (kv_rewind), else starts over. */
+/* The reasoning a turn may write (GEMMA4_THINK_BUDGET, 512 tokens; 0: no limit). With tools in its
+ * prompt Gemma 4 reasons before it answers, and MedGemma 2 26B-A4B once reasoned for all of the
+ * 2,048 tokens its client allowed and gave no answer: eight minutes on a Ryzen. Past the budget the
+ * engine writes `<channel|>` for the model, which closes the thought, and the model goes on with
+ * its answer (budget forcing). Counted over the whole turn, so a thought reopened is closed again
+ * at once. */
+static int g_chan_open = -1, g_chan_close = -1, g_think_budget;
+
 static const ColiServeWireProfile g4_wire = {
     .max_header_bytes = 511,
     .max_payload_bytes = 1u << 26,
@@ -1598,6 +1608,8 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
     coli_serve_stdio_init();
     int eos[8];
     const int n_eos = coli_load_stop_ids(dir, eos, 8, NULL);
+    g_chan_open = tok_single(tokenizer, "<|channel>"); g_chan_close = tok_single(tokenizer, "<channel|>");
+    g_think_budget = g_chan_open >= 0 && g_chan_close >= 0 ? env_int("GEMMA4_THINK_BUDGET", 512) : 0;
     g_kv_dir = getenv("GEMMA4_KV_DIR");
     if (g_kv_dir && !*g_kv_dir) g_kv_dir = NULL;
     if (g_kv_dir) {
@@ -1674,9 +1686,13 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
         } else prefill(m, ids + keep, n_prompt - keep, logits, NULL);
         if (from_disk) fprintf(stderr, "[gemma4] system turn: %d tokens read back from disk in %.2f s\n", sys_end, snap_s);
         const double prefill_s = now_s() - t_prefill;
-        int emitted = 0, limited = 1, cancelled = 0, done_early = 0;
+        int emitted = 0, limited = 1, cancelled = 0, done_early = 0, in_thought = 0, thought_n = 0, cut = 0;
         while (emitted < budget && !cancelled && !done_early) {
-            const int token = sample(logits, c->vocab, cmd.temperature, cmd.top_p);
+            int token = sample(logits, c->vocab, cmd.temperature, cmd.top_p);
+            if (in_thought && g_think_budget > 0 && thought_n >= g_think_budget) { token = g_chan_close; cut = 1; }
+            if (token == g_chan_open) in_thought = 1;
+            else if (token == g_chan_close) in_thought = 0;
+            else if (in_thought) thought_n++;
             int stop = 0;
             for (int i = 0; i < n_eos; i++) stop |= token == eos[i];
             if (stop) { limited = 0; break; }
@@ -1706,8 +1722,9 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
         {   /* one line a request in the server's log: counts and times, no text */
             const double gen_s = wall - prefill_s - (t_prefill - started);
             fprintf(stderr, "[gemma4] request: %d prompt tokens, %d reused, read in %.1f s (%.1f tok/s); "
-                    "%d generated in %.1f s (%.1f tok/s)\n", n_prompt, keep, prefill_s,
-                    prefill_s > 0 ? (n_prompt - keep) / prefill_s : 0.0, emitted, gen_s, gen_s > 0 ? emitted / gen_s : 0.0);
+                    "%d generated (%d reasoning%s) in %.1f s (%.1f tok/s)\n", n_prompt, keep, prefill_s,
+                    prefill_s > 0 ? (n_prompt - keep) / prefill_s : 0.0, emitted, thought_n,
+                    cut ? ", cut at GEMMA4_THINK_BUDGET" : "", gen_s, gen_s > 0 ? emitted / gen_s : 0.0);
             fflush(stderr);
         }
         const uint64_t th = m->e_hits - hits0, tm = m->e_miss - miss0;
